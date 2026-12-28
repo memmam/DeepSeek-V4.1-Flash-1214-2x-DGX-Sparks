@@ -1,0 +1,180 @@
+Subject: [PATCH] dsv41: pack whole replicated KV families into the display carveout
+
+For TensorFold at 83b5b7f186570f74066f31454b43f499d54a8628.
+In Mia's two-Spark 1214 recipe place this file in zig/patches-upstream/
+after 0135 and rebuild the two native executables. The recipe applies
+the patch from the TensorFold repository root.
+
+Keep logical order, kernel bindings, page tables and rollback unchanged.
+Compare the 256 subsets of eight aligned families only for replicated
+KV and an empty span. Retain first fit for ties and other layouts.
+The allocator, boot check and pool hints all use the same choice.
+
+Host test at the TensorFold root: zig build test-dsv41-kv
+On both ranks at 1572864 tokens with KV_SPLIT=0 and a 510 or 512 MiB
+loan, expect 495 MiB in the carveout (4 of 8), 2190 MiB elsewhere.
+Check both ranks and run the inference benchmark before adopting.
+To revert, restore the original executables and omit this patch on rebuild.
+
+diff --git a/zig/src/families/deepseek_v41/kv/device.zig b/zig/src/families/deepseek_v41/kv/device.zig
+index ed4742ee5c00..d1741dfa5946 100644
+--- a/zig/src/families/deepseek_v41/kv/device.zig
++++ b/zig/src/families/deepseek_v41/kv/device.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const sessions = @import("sessions");
++const placement = @import("placement.zig");
+ const Pool = sessions.Pool;
+ const PageStore = sessions.PageStore;
+ 
+@@ -47,17 +48,19 @@
+     carved: u64 = 0,
+     skip_clean_sync: bool = false,
+ 
+-    /// Allocates every family's tensor (zeroed), from `carve` first when it is given, and the tables for `slots` slots.
++    /// Allocate tensors in logical order. Only the backing memory changes with the selection.
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, ctx: *const cuda.Context, pool: *Pool, compute: cuda.Stream, slots: u32, max_pages: u32, carve: ?*cuda.Carveout) !DevicePool {
+         const fams = pool.layout.families;
+         const t = try gpa.alloc(cuda.DeviceBuffer, fams.len);
+         errdefer gpa.free(t);
+         var made: usize = 0;
+         errdefer for (t[0..made]) |*b| drop(carve, b);
++        const selected: placement.Selection = if (carve) |c| placement.selectFamilies(pool.layout, pool.npages, &c.spans) else .{};
+         var carved: u64 = 0;
+         for (fams, 0..) |f, i| {
+             const len = tensorLen(pool, f);
+-            t[i] = (if (carve) |c| try c.take(len) else null) orelse try cuda.DeviceBuffer.alloc(d, len);
++            const source = if (selected.allows(i)) carve else null;
++            t[i] = (if (source) |c| try c.take(len) else null) orelse try cuda.DeviceBuffer.alloc(d, len);
+             made += 1;
+             if (t[i].borrowed) carved += len else try t[i].fill8(0, compute.handle);
+         }
+@@ -95,12 +98,14 @@
+         return @as(usize, pool.familyTensorPages(f)) * f.pageBytes(pool.page);
+     }
+ 
+-    /// Bytes of `pool` that `init` would place in `carve`: its first-fit placement, run on a copy of the spans.
++    /// Replay the selection and placement on a copy of the spans for the boot memory check.
+     pub fn carvedBytes(pool: *const Pool, carve: ?*const cuda.Carveout) u64 {
+         const c = carve orelse return 0;
+         var spans = c.spans;
++        const selected = placement.selectFamilies(pool.layout, pool.npages, &spans);
+         var n: u64 = 0;
+-        for (pool.layout.families) |f| {
++        for (pool.layout.families, 0..) |f, i| {
++            if (!selected.allows(i)) continue;
+             const len = tensorLen(pool, f);
+             if (spans.take(len) != null) n += len;
+         }
+diff --git a/zig/src/families/deepseek_v41/kv/placement.zig b/zig/src/families/deepseek_v41/kv/placement.zig
+index 44b1e3ff2ca0..8a34b6165c7d 100644
+--- a/zig/src/families/deepseek_v41/kv/placement.zig
++++ b/zig/src/families/deepseek_v41/kv/placement.zig
+@@ -1,10 +1,53 @@
+-//! TF_CUDA_CARVEOUT=1: first-fit placement of a pool of any size, so a largest-pool hint is checked at its own size.
++//! TF_CUDA_CARVEOUT=1: price each candidate pool using the same whole-family placement as DevicePool.
+ 
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const sessions = @import("sessions");
+ const budget = @import("budget.zig");
+ const Spans = cuda.carveout.Spans;
++
++/// A set bit lets the family try the carveout. The default preserves first fit.
++/// Never change the logical order of the tensors or page tables.
++pub const Selection = struct {
++    mask: u8 = 0xff,
++
++    pub fn allows(s: Selection, i: usize) bool {
++        return i >= 8 or (s.mask & (@as(u8, 1) << @intCast(i))) != 0;
++    }
++};
++
++/// For the eight replicated families and one empty span, all lengths are
++/// aligned and every subset fits exactly when its sum fits. Keep first fit
++/// on ties and for all other layouts. No allocation or per-token work.
++pub fn selectFamilies(layout: sessions.Layout, npages: u64, spans: *const Spans) Selection {
++    if (layout.families.len != 8 or spans.n != 0) return .{};
++    var sizes: [8]u64 = undefined;
++    var best: u64 = 0;
++    for (layout.families, 0..) |f, i| {
++        if (f.split) return .{};
++        const len = (npages + 1) * f.pageBytes(layout.page); // include the null page
++        if (len % cuda.carveout.alignment != 0) return .{};
++        sizes[i] = len;
++        if (len <= spans.size - best) best += len;
++    }
++    var chosen: Selection = .{};
++    if (best == spans.size) return chosen;
++    subsets: for (1..256) |mask| {
++        const candidate: Selection = .{ .mask = @intCast(mask) };
++        var bytes: u64 = 0;
++        for (sizes, 0..) |len, i| {
++            if (!candidate.allows(i)) continue;
++            if (len > spans.size - bytes) continue :subsets;
++            bytes += len;
++        }
++        if (bytes > best) {
++            best = bytes;
++            chosen = candidate;
++            if (best == spans.size) break;
++        }
++    }
++    return chosen;
++}
+ 
+ /// What DevicePool.init places in a carveout: the families in order (unnamed), page, TP world, the free spans (a copy).
+ pub const Placement = struct {
+@@ -32,8 +75,10 @@
+     pub fn carved(p: *const Placement, tokens: u64) u64 {
+         var spans = p.spans;
+         const npages = tokens / p.page;
++        const selected = selectFamilies(p.poolLayout(), npages, &p.spans);
+         var n: u64 = 0;
+-        for (p.fams[0..p.n]) |f| {
++        for (p.fams[0..p.n], 0..) |f, i| {
++            if (!selected.allows(i)) continue;
+             const pages = if (f.split and p.world > 1) npages / p.world + 2 else npages + 1;
+             const len = pages * f.pageBytes(p.page);
+             if (spans.take(len) != null) n += len;
+@@ -107,6 +152,39 @@
+ const testing = std.testing;
+ const layout_mod = @import("layout.zig");
+ 
++test "replicated stock pool places all four index tensors in either Spark loan" {
++    var l = try layout_mod.Layout.fromConfig(Pinned{}, .{});
++    const tokens = 1_572_864;
++    var pool = try sessions.Pool.init(testing.allocator, l.pool(), tokens, 1, 0);
++    defer pool.deinit();
++    for ([_]usize{ 510, 512 }) |mib| {
++        const spans: Spans = .{ .size = mib << 20 };
++        const p = Placement.of(l.pool(), 2, spans);
++        const choice = selectFamilies(pool.layout, pool.npages, &spans);
++        try testing.expectEqual(@as(u8, 0xaa), choice.mask);
++        try testing.expectEqual(@as(u64, 519_129_600), p.carved(tokens));
++        try testing.expectEqual(@as(u64, 532_477_440), p.carved(1_613_312));
++        if (mib == 512) {
++            try testing.expectEqual(@as(u64, (512 << 20) - 512), p.carved(1_626_624));
++            try testing.expect(p.carved(1_626_624 + 512) < p.carved(1_626_624));
++        }
++        const c: cuda.Carveout = .{ .d = undefined, .fd = -1, .handle = 0, .host = undefined, .dev = 0, .flags = 0, .spans = spans };
++        try testing.expectEqual(p.carved(tokens), @import("device.zig").DevicePool.carvedBytes(&pool, &c));
++    }
++}
++
++test "preserve first fit on ties, existing spans and split pools" {
++    var l = try layout_mod.Layout.fromConfig(Pinned{}, .{});
++    var spans: Spans = .{ .size = 512 << 20 };
++    const p = Placement.of(l.pool(), 2, spans);
++    try testing.expectEqual(@as(u8, 0xff), selectFamilies(l.pool(), 5856, &spans).mask);
++    try testing.expectEqual(@as(u64, 536_782_336), p.carved(1_499_136));
++    var split_layout = try layout_mod.Layout.fromConfig(Pinned{}, .{ .split = true });
++    try testing.expectEqual(@as(u8, 0xff), selectFamilies(split_layout.pool(), 6144, &spans).mask);
++    _ = spans.take(256);
++    try testing.expectEqual(@as(u8, 0xff), selectFamilies(l.pool(), 6144, &spans).mask);
++}
++
+ test "placement at any size matches DevicePool.carvedBytes over the real pool" {
+     var l = try layout_mod.Layout.fromConfig(Pinned{}, .{ .split = true });
+     const spans: Spans = .{ .size = 1792 << 20 };

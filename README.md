@@ -21,6 +21,10 @@ Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two
 
 ---
 
+## Arch Linux and native serving in this fork
+
+[Run TensorFold without Docker after capture](native/README.md) on two Arch Linux ARM Sparks. The native guide covers runtime extraction, optional vision, live spark-attic sizing, per-launch KV experiments and a separate experimental allocator patch. For host setup and network tests see [arch-dgx-spark-scripts](https://github.com/memmam/arch-dgx-spark-scripts). The standard Docker workflow remains available below.
+
 ## Performance
 
 Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2, `EXPERT_TOPP=0.85`, DSpark drafts on, strictly 100% unbiased sampling):
@@ -75,7 +79,7 @@ Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2,
 ## Quick Start
 
 ```bash
-git clone https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.git
+git clone https://github.com/memmam/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.git
 cd DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
 cp scripts/local.sh.example scripts/local.sh
 # Edit scripts/local.sh: set WORKER, FABRIC_PEER, MODEL_DIR, WORKER_MODEL_DIR

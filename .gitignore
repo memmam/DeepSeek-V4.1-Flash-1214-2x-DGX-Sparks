@@ -6,3 +6,10 @@ opt-loop/
 handoff_v*.md
 docs/
 runs/
+# Keep local TensorFold captures and runtime data private.
+launch.json
+launch.pending
+tensorfold-native/
+native/trial/
+native/*.json
+native/*.tar

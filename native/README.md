@@ -1,0 +1,132 @@
+# Native TensorFold on two Arch Linux ARM Sparks
+
+This fork can run both ranks as transient systemd services after a one-time Docker build and capture. [spark-native.py](spark-native.py) keeps the prepared weights, assets and Engram files in place. Only the executable runtime and two libraries need copying. Normal `start.sh` and `stop.sh` commands still manage Docker.
+
+The original pair ran a 64 KiB kernel with two RoCE rails, one combined Ethernet channel per rail and the 512 MiB display reservation. See [the Arch host scripts](https://github.com/memmam/arch-dgx-spark-scripts) for setup, the headless service, recovery and measurements. The names `spark-head` (rank 0) and `spark-worker` (rank 1) are examples. On both hosts, either use the launcher rendered by the Arch scripts or edit `HOSTS` in a **local copy** of the launcher to match both short hostnames. Keep the rank numbers, binaries and commands paired.
+
+## Starting from a working Docker recipe
+
+Use this fork's [quick start](../README.md#quick-start) on the head. Use the default container name, set `VISION_ON_WORKER=0` for the optional local encoder, and keep the API private with `HOST=127.0.0.1`. If you want to require [spark-attic](https://github.com/bertholomus/spark-attic), set `SPARK_ATTIC=1` before Docker startup. An automatic launch that skipped attic captures a plan with attic off. Use the default socket and key paths. Verify the engine can serve before continuing.
+
+Use the same regular login you used for the recipe. It needs access to Docker for capture, sudo for systemd, Python 3 with pidfd support, the NVIDIA driver and userspace libraries, and rdma-core with the mlx5 provider. Install `acl` if the launcher needs temporary access to the attic socket. Keep the recipe checkout on the head. The worker only needs [the launcher](spark-native.py) from this fork. Run these examples from a directory containing the launcher, or copy it to `~/spark-native.py`.
+
+**Already using the native launcher?** Keep your runtime and local plan. Keep your hostname mapping when updating the script on both nodes and skip to [launch](#launch). Docker is only needed again for a new capture or build.
+
+### Stage the runtime on both nodes
+
+Leave both recipe containers running. Use a fresh destination on each host. The following paths match the CUDA 13.3 image used here. If an image changes, check the actual paths inside that container. Keep CUDA driver, NVML, RDMA, libc and the dynamic loader from Arch.
+
+```bash
+(
+    set -eu
+    ctr=dsv41-1017-exl3-tf
+    root="$HOME/tensorfold-native"
+    mkdir -m 700 "$root"
+    docker cp "$ctr:/opt/tensorfold/." "$root/"
+    mkdir -p "$root/lib"
+    docker cp -L "$ctr:/usr/lib/aarch64-linux-gnu/libnccl.so.2" "$root/lib/libnccl.so.2"
+    docker cp -L "$ctr:/usr/local/cuda-13.3/targets/sbsa-linux/lib/libcublasLt.so.13" "$root/lib/libcublasLt.so.13"
+    LD_LIBRARY_PATH="$root/lib" python3 - <<'PY'
+import ctypes
+for lib in ("libcuda.so.1", "libnvidia-ml.so.1", "libnccl.so.2", "libcublasLt.so.13",
+            "libibverbs.so.1", "libmlx5.so.1", "libtfgrammar.so"):
+    ctypes.CDLL(lib)
+    print("Loaded", lib)
+PY
+)
+```
+
+The 1017 container name is also the 1214 recipe default. A failed copy can leave a partial directory. Inspect it before retrying. Keep the private runtime, credentials and captures out of Git.
+
+### Capture both ranks before stopping Docker
+
+On **each** node, as the recipe user, run
+
+```bash
+python3 spark-native.py capture
+```
+
+Wait for both to print `PASS`. Capture checks the rank, local bind mounts, readability, loopback listener and executable startup. It stores a local command and environment in `~/tensorfold-native/trial/launch.json`. This file can contain sensitive settings. Keep it private. Do not copy the plan between ranks. Keep the recipe's owner-only rank secret and optional API key in place. A failed check can leave `trial/launch.pending`. Correct the cause and repeat capture before trying to serve.
+
+Now run `./stop.sh` from the recipe root on the head. Leave the prepared data, original model, vision files and secret files on disk. Docker and containerd may stay off during native inference.
+
+## Launch
+
+Start the **worker** first, then the **head** in a second terminal. Use this command on each host.
+
+```bash
+python3 spark-native.py start
+```
+
+The worker command returns after launching its unit. The head follows only the current invocation until the API is ready. Use `python3 spark-native.py logs` to reattach or Ctrl-C to detach. The service continues after logout. The API listens on loopback, normally port 8888.
+
+To stop, run `sudo systemctl stop tf-native.service` on each host. The vision sidecar is bound to the head unit. These units do not autostart after reboot. Stop both native ranks before returning to Docker or swapping binaries.
+
+### Optional vision on the head
+
+With `uv` installed and the original model index available, run `python3 spark-native.py vision-setup` once on the head. It creates a separate Python 3.13 environment, installs the encoder dependencies and runs a CUDA warmup. The launcher finds the encoder relative to this checkout or in `~/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` when used standalone.
+
+Start the worker normally. On the head, use the commands below in place of a text-only start.
+
+```bash
+python3 spark-native.py start --vision
+python3 spark-native.py vision-test
+sudo journalctl -b -u tf-vision -n 20 --no-pager
+```
+
+The encoder listens on 127.0.0.1 port 18950, loads weights on demand and unloads them after 60 idle seconds. The Python process stays alive. The image ordering test passed all 22 cases on the original pair.
+
+### KV pool and display memory
+
+The native launcher reads `/run/spark-attic/status.json` independently on each host for enabled daemon plans. It checks readiness and freshness twice, before starting the unit and again inside it. It requests the largest contiguous block rounded down to even MiB, capped at 2044 MiB. A stale or unusable block stops the launch. After stopping a previous rank, wait for its loan to return. This memory belongs to the display reservation and never adds to Linux MemTotal.
+
+Use the same `--pool-tokens` value on both ranks, in multiples of 512. The flag affects one launch. The captured default returns when you omit it. Keep `KV_SPLIT=0` for the figures below. The 1,048,576-token per-request limit is independent of the shared capacity available to four slots.
+
+| Shared tokens | KV in loan | KV outside loan per rank | Evidence |
+| ---: | ---: | ---: | --- |
+| 1,572,864 | 438 MiB | 2,247 MiB | Original rank 0 log, one of eight tensors |
+| 1,499,136 | 511 MiB | 2,047 MiB | Rank 0 log with 512 MiB loan, two tensors |
+| 1,493,504 | 509 MiB | 2,039 MiB | Calculated alternative if either loan is 510 MiB |
+
+TensorFold truncates each printed value. At 1,499,136 tokens the two tensors use approximately 511.92 MiB. The smaller pool trades 73,728 shared tokens for about 200 MiB less KV outside the loan per rank. For that experiment start the worker with `python3 spark-native.py start --pool-tokens 1499136`, then the head with `python3 spark-native.py start --vision --pool-tokens 1499136`.
+
+Check placement on **both** hosts. Verify the actual transport and measured headroom under your workload.
+
+```bash
+sudo journalctl -b -u tf-native -o cat --no-pager |
+    grep -E 'family tensors|boot growth|tp: rank|display carveout' | tail -10
+cat /run/spark-attic/status.json
+free -k -s 2 -c 5
+```
+
+On the head, run `python3 tools/bench.py --out ~/native-baseline.json` from the recipe root. Compare like-for-like runs with matching clocks, vision state, pool size and concurrency. Check for cached prompts. Keep a different output filename for each run and compare with `python3 tools/bench.py --compare ~/native-baseline.json ~/native-test.json`.
+
+## Experimental whole-tensor placement
+
+[Patch 0136](0136-dsv41-pack-kv-carveout.patch) targets TensorFold `83b5b7f186570f74066f31454b43f499d54a8628`. It is **outside** the automatic patch directory. The two measurements above used the existing allocator. The new Zig code still needs compilation and a two-Spark benchmark.
+
+The patch checks the 256 subsets of the eight replicated tensors at allocation time. It keeps tensor indices, page tables, estimates and actual placement consistent. Split KV, populated spans, unsupported layouts and ties retain first fit. At the original 1,572,864-token pool it predicts four index tensors totaling 495.08 MiB in either a 510 or 512 MiB loan, saving about 57 MiB per rank. At 1,613,312 tokens the prediction is 507.81 MiB in either loan, close to the original regular memory cost. At 1,626,624 tokens it predicts 512 bytes left in a 512 MiB loan and about 18 MiB extra outside it. A 510 MiB loan cannot fit that last combination.
+
+For a separate test build, run the following on one Spark from the fork root with Docker available. This uses the recipe's default builder and a separate temporary context. It does not touch the running installation or resync model data.
+
+```bash
+(
+    set -eu
+    ctx=$(mktemp -d)
+    echo "Staged sources in $ctx"
+    cp zig/Dockerfile "$ctx/"
+    cp -R zig/patches-upstream "$ctx/"
+    cp native/0136-dsv41-pack-kv-carveout.patch "$ctx/patches-upstream/"
+    docker build --target builder -t tf-dsv41:kv-pack-test \
+        --build-arg TF_REF=83b5b7f186570f74066f31454b43f499d54a8628 "$ctx"
+    docker run --rm --workdir /tensorfold --entrypoint /opt/zig/zig \
+        tf-dsv41:kv-pack-test build test-dsv41-kv
+    docker run --rm --entrypoint tar tf-dsv41:kv-pack-test \
+        -C /opt/tensorfold/bin -cf - tensorfold-dsv41 tf-dsv41 > "$ctx/ranks.tar"
+    echo "Test binaries in $ctx/ranks.tar"
+)
+```
+
+Only proceed if the build and tests pass. Keep backups of both original binaries. Stop serving on both machines and extract the same two test binaries into each `~/tensorfold-native/bin/`. Start both ranks without a pool override if the captured pool is stock. Check for `495 of the pool's 2685 MiB` and `4 of 8 family tensors` on both. Repeat the text and vision tests. Restore the saved binaries on both hosts to undo the experiment.
+
+The launcher tests run locally with `python3 -m unittest discover -s native` from the fork root. They use synthetic plans and stub out systemd and the GPU.
