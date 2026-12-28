@@ -1,5 +1,7 @@
 """Host-only regression tests for the transient launcher."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -7,7 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 spec = importlib.util.spec_from_file_location("spark_native", Path(__file__).with_name("spark-native.py"))
 launcher = importlib.util.module_from_spec(spec)
@@ -102,3 +104,180 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(result["TF_DSV41_CONTEXT"], "1048576")
             self.assertEqual(result["TF_CUDA_CARVEOUT_MIB"], "512")
             self.assertEqual(launcher.PLAN.read_text(), plan)
+
+
+class StopTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.plan = self.root / "launch.json"
+        self.status = self.root / "status.json"
+        self.mock(launcher, "PLAN", self.plan)
+        self.mock(launcher, "SOCK", self.root / "attic.sock")
+        self.mock(launcher.socket, "gethostname", return_value="spark-head")
+        self.mock(os, "getuid", return_value=1000, create=True)
+        self.mock(Path, "home", return_value=self.root)
+        fake_pwd = unittest.mock.Mock()
+        fake_pwd.getpwuid.return_value.pw_dir = str(self.root)
+        self.enterContext(patch.dict(sys.modules, {"pwd": fake_pwd}))
+        self.states = {"tf-native.service": "active", "tf-vision.service": "active"}
+        self.show = self.mock(launcher.sp, "check_output",
+                              side_effect=lambda argv, **kw: self.states[argv[2]] + "\n")
+        self.auth = ["sudo", "-v"]
+        self.flush = ["sudo", "-n", "sysctl", "-w", "vm.drop_caches=2"]
+        self.run = self.mock(launcher.sp, "run", side_effect=self.command)
+        self.snapshot = launcher.memory_snapshot
+        self.stats = self.mock(launcher, "memory_snapshot", side_effect=[
+            {"MemFree": 1024, "Non-slab reclaimable": 2048},
+            {"MemFree": 3072, "Non-slab reclaimable": 0}])
+        self.clock = self.mock(launcher.time, "time", return_value=1000)
+        self.sleep = self.mock(launcher.time, "sleep", side_effect=AssertionError("unexpected sleep"))
+        self.out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
+    def mock(self, obj, name, *args, **kwargs):
+        return self.enterContext(patch.object(obj, name, *args, **kwargs))
+
+    def command(self, argv, check):
+        self.assertTrue(check)
+        if argv == self.auth:
+            return
+        if argv == self.flush:
+            self.assertTrue(all(s == "inactive" for s in self.states.values()))
+            self.assertEqual(self.stats.call_count, 1)
+        else:
+            self.assertEqual(argv[:-1], ["sudo", "-n", "systemctl", "stop"])
+            self.assertEqual(self.states[argv[-1]], "active")
+            self.states[argv[-1]] = "inactive"
+
+    def loan(self, updated, lent=0, draining=0):
+        self.plan.write_text(json.dumps([[], {"TF_CUDA_CARVEOUT": "1",
+                                              "TF_CUDA_CARVEOUT_SOURCE": "daemon"}]))
+        self.status.write_text(json.dumps(dict(name="spark-attic", state="ready", validated=True,
+                                              updated=updated, lent_mib=lent, draining_mib=draining)))
+
+    def test_head_waits_for_return_and_reports_deltas(self):
+        self.loan(999, lent=512)
+        reports = iter([(1000, 0, 0), (1001, 0, 512), (1002, 0, 0)])
+
+        def advance(seconds):
+            self.clock.return_value += seconds
+            self.loan(*next(reports))
+
+        self.sleep.side_effect = advance
+        launcher.cli(["stop"])
+        self.assertEqual(self.sleep.call_count, 3)
+        self.assertEqual([c.args[0] for c in self.run.call_args_list],
+                         [self.auth, ["sudo", "-n", "systemctl", "stop", "tf-native.service"],
+                          ["sudo", "-n", "systemctl", "stop", "tf-vision.service"], self.flush])
+        self.assertIn("(+2.00)", self.out.getvalue())
+        self.assertIn("(-2.00)", self.out.getvalue())
+
+    def test_collected_worker_still_flushes(self):
+        launcher.socket.gethostname.return_value = "spark-worker"
+        self.states = {"tf-native.service": "inactive"}
+        launcher.cli(["stop"])
+        self.assertEqual([c.args[0] for c in self.run.call_args_list], [self.auth, self.flush])
+
+    def test_worker_waits_for_attic_even_if_plan_was_removed(self):
+        launcher.socket.gethostname.return_value = "spark-worker"
+        self.states = {"tf-native.service": "active"}
+        self.loan(1000, lent=512)
+        self.plan.unlink()
+
+        def returned(seconds):
+            self.clock.return_value += seconds
+            report = json.loads(self.status.read_text())
+            report.update(updated=self.clock.return_value, lent_mib=0)
+            self.status.write_text(json.dumps(report))
+
+        self.sleep.side_effect = returned
+        launcher.cli(["stop"])
+        self.sleep.assert_called_once_with(1)
+        self.assertFalse(self.plan.exists())
+        self.assertEqual(self.run.call_args.args[0], self.flush)
+
+    def test_peer_exits_between_probe_and_stop(self):
+        def disappear(argv, check):
+            if argv[-1] == "tf-native.service":
+                self.states = dict.fromkeys(self.states, "inactive")
+                raise launcher.sp.CalledProcessError(5, argv)
+            self.command(argv, check)
+
+        self.run.side_effect = disappear
+        launcher.cli(["stop"])
+        self.assertEqual(self.run.call_args.args[0], self.flush)
+
+    def test_missing_unit_exit_code_with_active_service_aborts(self):
+        self.run.side_effect = [None, launcher.sp.CalledProcessError(5, "systemctl")]
+        with self.assertRaises(launcher.sp.CalledProcessError):
+            launcher.cli(["stop"])
+        self.stats.assert_not_called()
+
+    def test_text_only_without_capture_or_sidecar(self):
+        self.states["tf-vision.service"] = "inactive"
+        launcher.cli(["stop"])
+        self.assertEqual(self.run.call_args_list[1].args[0], ["sudo", "-n", "systemctl", "stop", "tf-native.service"])
+        self.assertEqual(self.run.call_args.args[0], self.flush)
+
+    def test_failed_stop_aborts(self):
+        self.run.side_effect = [None, launcher.sp.CalledProcessError(1, "systemctl")]
+        with self.assertRaises(launcher.sp.CalledProcessError):
+            launcher.cli(["stop"])
+        self.assertEqual(self.run.call_count, 2)
+        self.stats.assert_not_called()
+
+    def test_unknown_state_or_bus_failure_aborts(self):
+        self.show.side_effect = ["", launcher.sp.CalledProcessError(1, "systemctl")]
+        for error in (SystemExit, launcher.sp.CalledProcessError):
+            with self.assertRaises(error):
+                launcher.cli(["stop"])
+        self.assertTrue(all(c.args[0] == self.auth for c in self.run.call_args_list))
+
+    def test_restart_during_shutdown_aborts(self):
+        self.run.side_effect = None  # Unit still active after the stop job.
+        with self.assertRaisesRegex(SystemExit, "still running"):
+            launcher.cli(["stop"])
+        self.stats.assert_not_called()
+
+    def test_drain_timeout_aborts(self):
+        self.loan(1000, draining=512)
+        self.mock(launcher.time, "monotonic", side_effect=[0, 61])
+        with self.assertRaisesRegex(SystemExit, "Skipping cache flush"):
+            launcher.cli(["stop"])
+        self.stats.assert_not_called()
+
+    def test_missing_attic_status_aborts(self):
+        self.loan(999)
+        self.status.unlink()
+        with self.assertRaisesRegex(SystemExit, "Cannot read"):
+            launcher.cli(["stop"])
+        self.stats.assert_not_called()
+
+    def test_invalid_return_confirmation_aborts(self):
+        for args in [(1001,), (1000, False, 0), (1000, 0, -1)]:
+            with self.subTest(args=args):
+                self.loan(*args)
+                with self.assertRaisesRegex(SystemExit, "Invalid"):
+                    launcher.cli(["stop"])
+                self.stats.assert_not_called()
+
+    def test_disabled_attic_ignores_unrelated_loans(self):
+        self.loan(1000, lent=512)
+        self.plan.write_text(json.dumps([[], {"TF_CUDA_CARVEOUT": "0"}]))
+        launcher.cli(["stop"])
+        self.sleep.assert_not_called()
+        self.assertEqual(self.run.call_args.args[0], self.flush)
+
+    def test_flush_failure_propagates(self):
+        self.states = dict.fromkeys(self.states, "inactive")
+        self.run.side_effect = [None, launcher.sp.CalledProcessError(1, "sysctl")]
+        with self.assertRaises(launcher.sp.CalledProcessError):
+            launcher.cli(["stop"])
+        self.assertEqual(self.stats.call_count, 1)
+
+    def test_snapshot(self):
+        data = "MemFree: 1024 kB\nMemAvailable: 4096 kB\nKReclaimable: 240 kB\nSReclaimable: 32 kB\n"
+        with patch("builtins.open", mock_open(read_data=data)):
+            self.assertEqual(self.snapshot(), {"MemFree": 1024, "MemAvailable": 4096,
+                                                 "Non-slab reclaimable": 208})

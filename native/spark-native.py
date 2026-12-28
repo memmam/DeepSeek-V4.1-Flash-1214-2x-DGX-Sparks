@@ -5,7 +5,8 @@ Each start sizes an enabled daemon carveout from the local spark-attic status.
 Optional: run vision-setup on the head once with the Mia checkout present.
 Start the worker first, then the head (optionally with start --vision).
 To try a different shared KV pool for one launch, pass the same --pool-tokens N on both.
-Stop with sudo systemctl stop tf-native on each host. Ctrl-C detaches logs only.
+Run stop on each host to stop its rank and flush reclaimable kernel caches (vm.drop_caches=2).
+Ctrl-C detaches logs only.
 """
 import os
 import sys
@@ -72,7 +73,7 @@ def require(ok, msg):
         sys.exit(msg)
 
 
-def attic_mib():
+def attic_status():
     path = SOCK.with_name("status.json")
     try:
         status = json.loads(path.read_text())
@@ -84,11 +85,93 @@ def attic_mib():
     require(type(updated) is int and type(interval) is int and interval > 0
             and abs(time.time() - updated) <= max(60, 4 * interval),
             f"Stale or invalid timestamp in {path}. Check attic.service and retry.")
+    return status
+
+
+def attic_mib():
+    status = attic_status()
+    path = SOCK.with_name("status.json")
     largest, free, size = (status.get(k) for k in ("largest_mib", "free_mib", "size_mib"))
     require(all(type(x) is int for x in (largest, free, size)) and 0 <= largest <= free <= size,
             f"Invalid block sizes in {path}.")
     require(largest >= 2, "No contiguous 2 MiB attic block available. Check outstanding loans and retry.")
     return str(min(largest, ATTIC_MAX_MIB) // 2 * 2)
+
+
+def uses_attic(env):
+    return env.get("TF_CUDA_CARVEOUT") == "1" and env.get("TF_CUDA_CARVEOUT_SOURCE") == "daemon"
+
+
+def wait_for_loan():
+    # Stop must work even if the plan or the model files have gone away.
+    try:
+        _, env = json.loads(PLAN.read_text())
+        expected = uses_attic(env)
+    except (OSError, ValueError, TypeError, AttributeError):
+        expected = SOCK.exists() or SOCK.with_name("status.json").exists()
+    if not expected:
+        return
+
+    print("Waiting for spark-attic to confirm the local loan has returned...", flush=True)
+    stopped = int(time.time())
+    deadline = time.monotonic() + 60
+    while True:
+        status = attic_status()
+        loans = (status.get("lent_mib"), status.get("draining_mib"))
+        require(status.get("name") == "spark-attic" and status["updated"] <= time.time()
+                and all(type(x) is int and x >= 0 for x in loans),
+                "Invalid spark-attic loan report. Skipping cache flush.")
+        # Require a new report. The previous one could predate a short-lived loan.
+        if status["updated"] > stopped and loans == (0, 0):
+            return
+        require(time.monotonic() < deadline,
+                "No fresh confirmation from spark-attic after 60s. Skipping cache flush.")
+        time.sleep(1)
+
+
+def memory_snapshot():
+    fields = {"MemFree", "MemAvailable", "KReclaimable", "SReclaimable"}
+    with open("/proc/meminfo") as f:
+        kb = {k: int(v.split()[0]) for k, v in (line.split(":", 1) for line in f) if k in fields}
+    return {"MemFree": kb["MemFree"], "MemAvailable": kb["MemAvailable"],
+            "Non-slab reclaimable": kb["KReclaimable"] - kb["SReclaimable"]}
+
+
+def stop_local(worker):
+    units = ["tf-native.service"]
+    if not worker:
+        units.append("tf-vision.service")
+
+    def state(unit):
+        # show returns inactive for a transient unit already collected by systemd.
+        value = sp.check_output(["systemctl", "show", unit, "-p", "ActiveState", "--value"],
+                                text=True).strip()
+        require(value, f"Cannot confirm state of {unit}. Skipping cache flush.")
+        return value
+
+    # Prompt before checking the units, never between the final check and the flush.
+    sp.run(["sudo", "-v"], check=True)
+    stopped = ("inactive", "failed")
+    for unit in units:
+        # The peer can exit first. BindsTo can also remove the sidecar with the rank.
+        if state(unit) in stopped:
+            continue
+        try:
+            sp.run(["sudo", "-n", "systemctl", "stop", unit], check=True)
+        except sp.CalledProcessError as err:
+            # systemctl returns 5 (EXIT_NOTINSTALLED) for a unit collected mid-stop.
+            if err.returncode != 5 or state(unit) != "inactive":
+                raise
+    wait_for_loan()
+    require(all(state(unit) in stopped for unit in units),
+            "Local service still running or restarted. Skipping cache flush.")
+    print("Flushing host-wide reclaimable kernel caches (vm.drop_caches=2)...", flush=True)
+    before = memory_snapshot()
+    sp.run(["sudo", "-n", "sysctl", "-w", "vm.drop_caches=2"], check=True)
+    after = memory_snapshot()
+    for name, old in before.items():
+        new = after[name]
+        print(f"{name:22} {old / 1024:10.2f} -> {new / 1024:10.2f} MiB  ({(new - old) / 1024:+.2f})")
 
 
 def capture(info):
@@ -270,6 +353,8 @@ def main(action, vision=False, pool_tokens=None):
     worker = HOSTS[host][0] == "1"
     require(not worker or not (vision or action.startswith("vision-")),
             "Vision runs on rank 0. Use plain start on rank 1.")
+    if action == "stop":
+        return stop_local(worker)
     os.umask(0o077)
     candidate = PLAN.with_suffix(".pending")
     if action == "capture":
@@ -285,8 +370,7 @@ def main(action, vision=False, pool_tokens=None):
         cmd, env = json.loads((candidate if action == "_check" else PLAN).read_text())
         check(cmd, env, host)
     # Preflight before systemd-run, then refresh when the service reloads the plan.
-    if (action in ("start", "_serve") and env.get("TF_CUDA_CARVEOUT") == "1"
-            and env.get("TF_CUDA_CARVEOUT_SOURCE") == "daemon"):
+    if action in ("start", "_serve") and uses_attic(env):
         env["TF_CUDA_CARVEOUT_MIB"] = attic_mib()
     if pool_tokens is not None:
         # TP2 rounds to groups of two 256-token pages, even with replicated KV.
@@ -366,9 +450,11 @@ def main(action, vision=False, pool_tokens=None):
 def cli(argv):
     import argparse
 
-    parser = argparse.ArgumentParser(allow_abbrev=False, usage=(
-        "%(prog)s capture | vision-setup | start [--vision] [--pool-tokens N] | logs | vision-test"))
-    parser.add_argument("action", choices=("capture", "vision-setup", "start", "logs", "vision-test",
+    parser = argparse.ArgumentParser(
+        allow_abbrev=False,
+        usage="%(prog)s capture | vision-setup | start [--vision] [--pool-tokens N] | stop | logs | vision-test",
+        epilog="stop shuts down the local rank and flushes host-wide reclaimable caches with vm.drop_caches=2.")
+    parser.add_argument("action", choices=("capture", "vision-setup", "start", "stop", "logs", "vision-test",
                                            "_check", "_serve"), metavar="action")
     parser.add_argument("--vision", action="store_true", help="Start the vision sidecar on the head")
     parser.add_argument("--pool-tokens", type=int, metavar="N",
@@ -387,4 +473,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except (OSError, KeyError, ValueError, sp.CalledProcessError) as err:
-        sys.exit(f"Native launch failed: {err}")
+        sys.exit(f"Native command failed: {err}")

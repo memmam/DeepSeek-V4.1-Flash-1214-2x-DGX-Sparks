@@ -2,7 +2,7 @@
 
 This fork can run both ranks as transient systemd services after a one-time Docker build and capture. [spark-native.py](spark-native.py) keeps the prepared weights, assets and Engram files in place. Only the executable runtime and two libraries need copying. Normal `start.sh` and `stop.sh` commands still manage Docker.
 
-The original pair ran a 64 KiB kernel with two RoCE rails, one combined Ethernet channel per rail and the 512 MiB display reservation. See [the Arch host scripts](https://github.com/memmam/arch-dgx-spark-scripts) for setup, the headless service, recovery and measurements. The names `spark-head` (rank 0) and `spark-worker` (rank 1) are examples. On both hosts, either use the launcher rendered by the Arch scripts or edit `HOSTS` in a **local copy** of the launcher to match both short hostnames. Keep the rank numbers, binaries and commands paired.
+The original pair ran a 64 KiB kernel with two RoCE rails, one combined Ethernet channel per rail and the 512 MiB display reservation. See [the Arch host scripts](https://github.com/memmam/arch-dgx-spark-scripts) for setup, the headless service, recovery and measurements. The names `spark-head` (rank 0) and `spark-worker` (rank 1) are examples. On both hosts, edit the two keys in `HOSTS` in a **private copy** of [spark-native.py](spark-native.py) to match your short hostnames. Keep the rank numbers, binaries and commands paired.
 
 ## Starting from a working Docker recipe
 
@@ -60,7 +60,21 @@ python3 spark-native.py start
 
 The worker command returns after launching its unit. The head follows only the current invocation until the API is ready. Use `python3 spark-native.py logs` to reattach or Ctrl-C to detach. The service continues after logout. The API listens on loopback, normally port 8888.
 
-To stop, run `sudo systemctl stop tf-native.service` on each host. The vision sidecar is bound to the head unit. These units do not autostart after reboot. Stop both native ranks before returning to Docker or swapping binaries.
+### Stop and reclaim memory
+
+Run this command as your regular login on **each Spark**, even if its rank has already exited. It operates locally and asks for sudo credentials up front if needed.
+
+```bash
+python3 spark-native.py stop
+```
+
+The command stops the local rank and the head's optional vision sidecar. If the launch plan uses spark-attic, it waits up to 60 seconds for a new status report showing zero lent and draining MiB. If the plan is missing or unreadable, the presence of the attic socket or status file triggers the same check. The launcher checks the services again before running `sudo -n sysctl -w vm.drop_caches=2` once.
+
+If shutdown fails, a service restarts, or attic cannot confirm the return, the launcher skips the flush. A failed sysctl also returns an error. Correct the reported problem and rerun `stop` on that host.
+
+**The flush is host-wide.** It requests reclamation from kernel caches including NVIDIA's reusable memory pools and filesystem metadata. It leaves pooling enabled and omits the page-cache drop flag. Other workloads may need to rebuild cached metadata. The report shows before and after values for free, available and non-slab reclaimable memory. Some freed pages were already counted as available.
+
+For a comparison without the flush, use `sudo systemctl stop tf-native.service` on each running rank. The vision sidecar is bound to the head unit. Stop both ranks before returning to Docker or swapping binaries. These transient units do not autostart after reboot.
 
 ### Optional vision on the head
 
