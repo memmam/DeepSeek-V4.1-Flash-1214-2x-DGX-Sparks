@@ -3,8 +3,9 @@
 Capture once on BOTH hosts before Mia's ./stop.sh removes the containers.
 Each start sizes an enabled daemon carveout from the local spark-attic status.
 Optional: run vision-setup on the head once with the Mia checkout present.
-Start the worker first, then the head (optionally with start --vision).
-To try a different shared KV pool for one launch, pass the same --pool-tokens N on both.
+Start locally as before, or run start --peers TARGET ... on rank 0.
+Use start --config FILE for one SSH target per line in rank order.
+Only the head starts vision. Coordinated starts forward --pool-tokens to every worker.
 Run stop on each host to stop its rank and flush reclaimable kernel caches (vm.drop_caches=2).
 Ctrl-C detaches logs only.
 """
@@ -174,6 +175,14 @@ def stop_local(worker):
         print(f"{name:22} {old / 1024:10.2f} -> {new / 1024:10.2f} MiB  ({(new - old) / 1024:+.2f})")
 
 
+def world_size(env):
+    # This model has eight output groups. The shipped recipe prepares TP2.
+    world = env.get("TF_TP_WORLD")
+    require(world in ("2", "4", "8") and env.get("TF_COMM_BACKEND") == "roce",
+            "Expected a compatible RoCE plan for 2, 4 or 8 ranks. This recipe prepares 2.")
+    return int(world)
+
+
 def capture(info):
     conf = info["Config"]
     mounts = {m["Destination"]: m["Source"] for m in info["Mounts"] if m["Type"] == "bind"}
@@ -183,8 +192,7 @@ def capture(info):
                and not x.startswith(("TF_DSV41_VISION_", "TF_DSV41_PREPARED_WRITE=",
                                      "TF_CUDA_CARVEOUT_KEY=")))
     require(info["State"]["Running"], "Capture while the Docker rank is running.")
-    require(env.get("TF_TP_WORLD") == "2" and env.get("TF_COMM_BACKEND") == "roce",
-            "Expected the two-Spark RoCE recipe.")
+    world_size(env)
     for dest in ("/model", "/engram", "/assets", "/prepared", "/run/secrets/rank-secret"):
         require(dest in mounts, f"Missing bind mount for {dest}")
     if env.get("TF_CUDA_CARVEOUT") == "1":
@@ -213,6 +221,9 @@ def capture(info):
 
 def check(cmd, env, host):
     rank, binary, mode = HOSTS[host]
+    require(rank in map(str, range(world_size(env))), f"Invalid configured rank for {host}.")
+    require((binary, mode) == (("tensorfold-dsv41", "serve") if rank == "0" else ("tf-dsv41", "follow")),
+            f"Invalid rank command for {host}.")
     require(env["TF_TP_RANK"] == rank and cmd[:2] == [str(ROOT / "bin" / binary), mode],
             f"Wrong rank or command for {host}.")
     if rank == "0":
@@ -323,7 +334,7 @@ def startup_logs(cmd, worker, vision):
             if chunk:
                 sys.stdout.buffer.write(chunk)
                 sys.stdout.buffer.flush()
-                if worker and b"rank 1: loaded, following rank 0" in tail + chunk:
+                if worker and b"loaded, following rank 0" in tail + chunk:
                     return
                 tail = chunk[-64:]
             require(log.poll() is None, "Journal closed. Check sudo journalctl -b -u tf-native")
@@ -342,7 +353,111 @@ def startup_logs(cmd, worker, vision):
     sys.exit("Readiness timed out. Check sudo journalctl -b -u tf-native -u tf-vision")
 
 
-def main(action, vision=False, pool_tokens=None):
+def peer_list(targets, config):
+    import ipaddress
+    import re
+
+    if config is not None:
+        lines = Path(config).expanduser().read_text(encoding="utf-8").splitlines()
+        targets = [s for line in lines if (s := line.partition("#")[0].strip())]
+    if targets is None:
+        return ()
+    require(1 <= len(targets) <= 7, "Supply 1 to 7 worker SSH destinations, excluding the head.")
+    seen = set()
+    for target in targets:
+        user, at, address = target.rpartition("@")
+        require(not at or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", user),
+                "Invalid SSH username in worker list.")
+        try:
+            require("%" not in address, "Use an SSH alias for scoped addresses.")
+            key = str(ipaddress.ip_address(address))
+        except ValueError:
+            require(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", address)
+                    and not re.fullmatch(r"[0-9.]+", address),
+                    "Use one IP address or SSH alias per worker, optionally prefixed by user@.")
+            key = address.lower().rstrip(".")
+        require(key not in seen, f"Duplicate worker: {address}")
+        seen.add(key)
+    return tuple(targets)
+
+
+def agreement(env, rank):
+    # Only non-secret settings shared by the ranks. The SSH address can be on
+    # a different network from the captured RoCE rendezvous.
+    for key in ("TF_TP_MASTER", "TF_TP_PORT"):
+        require(env.get(key), f"Missing {key} in the captured plan.")
+    fields = ("TF_TP_WORLD", "TF_TP_MASTER", "TF_TP_PORT", "TF_DSV41_POOL_TOKENS",
+              "TF_DSV41_CONTEXT", "TF_DSV41_KV_SPLIT", "TF_DSV41_OWN_PREFILL", "TF_DSV41_PF_OVERLAP")
+    return {"TF_TP_RANK": str(rank), **{k: env.get(k) for k in fields}}
+
+
+def remote(target, args, *, prompt):
+    import shlex
+
+    # The remote login runs its own copy with its own plan, credentials and attic.
+    command = 'exec python3 -I "$HOME/spark-native.py" ' + shlex.join(args)
+    ssh = ["ssh", "-t" if prompt else "-T", "-oBatchMode=yes", "-oConnectTimeout=10",
+           "-oServerAliveInterval=5", "-oServerAliveCountMax=3", "--", target, command]
+    try:
+        sp.run(ssh, check=True, stdin=None if prompt else sp.DEVNULL)
+    except sp.CalledProcessError as err:
+        sys.exit(f"Command failed on {target} (exit {err.returncode}). Check SSH and the remote launcher.")
+
+
+def cancel_launch(tag):
+    # A partial start must never flush caches or stop a pre-existing unit.
+    def owning_tag():
+        return sp.check_output(["systemctl", "show", "tf-native.service", "-p", "Description",
+                                "--value"], text=True).strip()
+
+    if owning_tag() == tag:
+        sp.run(["sudo", "-v"], check=True)
+        if owning_tag() == tag:
+            sp.run(["sudo", "-n", "systemctl", "stop", "tf-native.service"], check=True)
+
+
+def start_group(peers, env, pool_tokens, verify, launch_head):
+    import secrets
+
+    world = world_size(env)
+    require(len(peers) == world - 1,
+            f"Captured TP{world} needs {world - 1} worker(s), got {len(peers)}. "
+            "Adding SSH targets cannot reshard a prepared model.")
+    jobs = []
+    for rank, target in enumerate(peers, 1):
+        args = ["start", "--expect", json.dumps(agreement(env, rank), separators=(",", ":"))]
+        if pool_tokens is not None:
+            args += ["--pool-tokens", str(pool_tokens)]
+        print(f"Checking rank {rank} on {target}...", flush=True)
+        remote(target, [*args, "--check"], prompt=False)
+        jobs.append((target, args))
+    if verify:
+        print(f"All {world} ranks passed preflight. No services started.")
+        return
+
+    sp.run(["sudo", "-v"], check=True)
+    tag = "spark-native-" + secrets.token_hex(16)
+    attempted = []
+    try:
+        for target, args in jobs:
+            print(f"Starting worker on {target}...", flush=True)
+            attempted.append(target)
+            remote(target, [*args, "--launch-id", tag], prompt=True)
+        launch_head(tag)
+    except (OSError, sp.SubprocessError, SystemExit, KeyboardInterrupt):
+        print("Launch interrupted. Checking this launch's units for cleanup...", file=sys.stderr)
+        for target in [None, *reversed(attempted)]:
+            try:
+                if target is None:
+                    cancel_launch(tag)
+                else:
+                    remote(target, ["_cancel", "--launch-id", tag], prompt=True)
+            except (OSError, sp.SubprocessError, SystemExit) as err:
+                print(f"Check tf-native.service on {target or 'this host'}: {err}", file=sys.stderr)
+        raise
+
+
+def main(action, vision=False, pool_tokens=None, peers=(), verify=False, expected=None, tag=None):
     host = socket.gethostname().split(".")[0]
     uid = os.getuid()
     import pwd
@@ -350,9 +465,12 @@ def main(action, vision=False, pool_tokens=None):
             "Use your normal login on a configured Spark, without sudo.")
     require(not any(c.isspace() or c == "%" for c in str(Path.home())),
             "The systemd paths require a home directory without whitespace or percent signs.")
-    worker = HOSTS[host][0] == "1"
+    worker = HOSTS[host][0] != "0"
+    require(not peers or not worker, "Only rank 0 can launch peers.")
+    if action == "_cancel":
+        return cancel_launch(tag)
     require(not worker or not (vision or action.startswith("vision-")),
-            "Vision runs on rank 0. Use plain start on rank 1.")
+            "Vision runs on rank 0. Use plain start on workers.")
     if action == "stop":
         return stop_local(worker)
     os.umask(0o077)
@@ -373,10 +491,15 @@ def main(action, vision=False, pool_tokens=None):
     if action in ("start", "_serve") and uses_attic(env):
         env["TF_CUDA_CARVEOUT_MIB"] = attic_mib()
     if pool_tokens is not None:
-        # TP2 rounds to groups of two 256-token pages, even with replicated KV.
-        require(action in ("start", "_serve") and 0 < pool_tokens < 2**64 and pool_tokens % 512 == 0,
-                "Use a positive multiple of 512 for --pool-tokens on both ranks.")
+        unit = 256 * world_size(env)
+        require(action in ("start", "_serve") and 0 < pool_tokens < 2**64 and pool_tokens % unit == 0,
+                f"Use a positive multiple of {unit} for --pool-tokens on every rank.")
         env["TF_DSV41_POOL_TOKENS"] = str(pool_tokens)
+    if expected is not None:
+        require(action == "_serve" or worker, "An SSH target resolved to the head instead of a worker.")
+        actual = agreement(env, env["TF_TP_RANK"])
+        mismatch = [k for k in actual if expected.get(k) != actual[k]]
+        require(not mismatch, f"{host}: mismatched launch settings: {', '.join(mismatch)}.")
     if action == "vision-setup":
         sp.run(vision_unit(cmd, env, uid, setup=True), check=True)
         return
@@ -404,21 +527,43 @@ def main(action, vision=False, pool_tokens=None):
         if vision:
             sidecar = vision_unit(cmd, env, uid)
             opts.append(f"--setenv=TF_DSV41_VISION_ADDR=127.0.0.1:{VISION_PORT}")
-        # The transient service reads the saved plan again. Forward only this launch's override.
-        service_args = ["_check" if test else "_serve"]
-        if pool_tokens is not None:
-            service_args += ["--pool-tokens", str(pool_tokens)]
-        sp.run(["sudo", "systemd-run", "--unit=tf-native", "--collect", "--service-type=exec",
-                f"--uid={uid}", f"--working-directory={STATE}", *opts,
-                "/usr/bin/python3", "-IS", SCRIPT, *service_args], check=True)
+        if peers or expected is not None or verify:
+            for name in (["tf-native", "tf-vision"] if vision else ["tf-native"]):
+                state = sp.check_output(["systemctl", "show", name + ".service", "-p",
+                                         "ActiveState", "--value"], text=True).strip()
+                require(state in ("inactive", "failed"), f"{host}: {name} is not stopped.")
+        if verify and not peers:
+            print(f"{host} rank {env['TF_TP_RANK']} passed preflight.")
+            return
+
+        # systemd re-reads the local plan. Recheck the agreed settings in that process.
+        def launch(launch_id):
+            service_args = ["_check" if test else "_serve"]
+            if pool_tokens is not None:
+                service_args += ["--pool-tokens", str(pool_tokens)]
+            extra = []
+            if launch_id:
+                extra = ["--description=" + launch_id, "--expand-environment=no"]
+                contract = expected if worker else agreement(env, 0)
+                service_args.extend(["--expect", json.dumps(contract, separators=(",", ":"))])
+            sp.run(["sudo", "systemd-run", "--unit=tf-native", "--collect", "--service-type=exec",
+                    f"--uid={uid}", f"--working-directory={STATE}", *opts, *extra,
+                    "/usr/bin/python3", "-IS", SCRIPT, *service_args], check=True)
+            if vision:
+                sp.run(sidecar, check=True)
+
+        if peers:
+            start_group(peers, env, pool_tokens, verify, launch)
+            if verify:
+                return
+        else:
+            launch(tag)
         if test:
             candidate.replace(PLAN)
             print("PASS. Captured local rank. Docker is still running.")
         elif worker:
-            print("Worker launched. Start rank 0 now. Use logs here to follow the worker.")
+            print(f"Worker rank {env['TF_TP_RANK']} launched." + ("" if tag else " Start rank 0 now."))
         else:
-            if vision:
-                sp.run(sidecar, check=True)
             startup_logs(cmd, False, vision)
         return
 
@@ -449,22 +594,46 @@ def main(action, vision=False, pool_tokens=None):
 
 def cli(argv):
     import argparse
+    import re
 
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
-        usage="%(prog)s capture | vision-setup | start [--vision] [--pool-tokens N] | stop | logs | vision-test",
+        usage="%(prog)s capture | vision-setup | start [--vision] [--pool-tokens N] "
+              "[--peers TARGET ... | --config FILE] [--check] | stop | logs | vision-test",
         epilog="stop shuts down the local rank and flushes host-wide reclaimable caches with vm.drop_caches=2.")
     parser.add_argument("action", choices=("capture", "vision-setup", "start", "stop", "logs", "vision-test",
-                                           "_check", "_serve"), metavar="action")
+                                           "_check", "_serve", "_cancel"), metavar="action")
     parser.add_argument("--vision", action="store_true", help="Start the vision sidecar on the head")
     parser.add_argument("--pool-tokens", type=int, metavar="N",
-                        help="Override shared KV tokens for one launch. Use the same multiple of 512 on both ranks.")
+                        help="Override shared KV tokens for one launch (multiple of 256 times the rank count).")
+    destinations = parser.add_mutually_exclusive_group()
+    destinations.add_argument("--peers", nargs="+", metavar="TARGET",
+                              help="Start workers by SSH in rank order. Omit the head. Up to 7 targets.")
+    destinations.add_argument("--config", metavar="FILE",
+                              help="Read worker destinations from a file, one per line in rank order.")
+    parser.add_argument("--check", action="store_true", help="Check launch plans without starting services.")
+    parser.add_argument("--expect", help=argparse.SUPPRESS)
+    parser.add_argument("--launch-id", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.vision and args.action != "start":
         parser.error("--vision is only valid with start")
     if args.pool_tokens is not None and args.action not in ("start", "_serve"):
         parser.error("--pool-tokens is only valid with start")
-    main(args.action, args.vision, args.pool_tokens)
+    if (args.peers or args.config is not None or args.check) and args.action != "start":
+        parser.error("--peers, --config and --check are only valid with start")
+    if args.launch_id is not None and not re.fullmatch("spark-native-[0-9a-f]{32}", args.launch_id):
+        parser.error("Invalid launch ID")
+    if args.expect is not None:
+        if (args.action not in ("start", "_serve") or args.vision or args.peers or args.config is not None
+                or bool(args.launch_id) != (args.action == "start" and not args.check)):
+            parser.error("Invalid internal rank request")
+        args.expect = json.loads(args.expect)
+        if not isinstance(args.expect, dict):
+            parser.error("Expected rank settings")
+    elif (args.action == "_cancel") != bool(args.launch_id):
+        parser.error("Invalid internal cleanup request")
+    main(args.action, args.vision, args.pool_tokens, peer_list(args.peers, args.config),
+         args.check, args.expect, args.launch_id)
 
 
 if __name__ == "__main__":

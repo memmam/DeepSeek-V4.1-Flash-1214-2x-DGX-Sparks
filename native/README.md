@@ -10,7 +10,7 @@ Use this fork's [quick start](../README.md#quick-start) on the head. Use the def
 
 Use the same regular login you used for the recipe. It needs access to Docker for capture, sudo for systemd, Python 3 with pidfd support, the NVIDIA driver and userspace libraries, and rdma-core with the mlx5 provider. Install `acl` if the launcher needs temporary access to the attic socket. Keep the recipe checkout on the head. The worker only needs [the launcher](spark-native.py) from this fork. Run these examples from a directory containing the launcher, or copy it to `~/spark-native.py`.
 
-**Already using the native launcher?** Keep your runtime and local plan. Keep your hostname mapping when updating the script on both nodes and skip to [launch](#launch). Docker is only needed again for a new capture or build.
+**Already using the native launcher?** [Update both copies from the head](#update-both-copies-from-the-head) and skip to [launch](#launch). Keep your runtime and local plan. Docker is only needed again for a new capture or build.
 
 ### Stage the runtime on both nodes
 
@@ -52,7 +52,42 @@ Now run `./stop.sh` from the recipe root on the head. Leave the prepared data, o
 
 ## Launch
 
-Start the **worker** first, then the **head** in a second terminal. Use this command on each host.
+### Start the pair from the head
+
+Install the same launcher revision on both hosts, with each host's private `HOSTS` mapping. Workers use `~/spark-native.py`. Run as the regular recipe user on rank 0. Use a verified SSH destination that works in batch mode. An IP address, an SSH alias or `user@address` works. The destination can use the management network. TensorFold still uses its captured RoCE addresses.
+
+With both services stopped, substitute your worker for the example address. The first command checks the launch without starting services or asking for sudo. The second repeats those checks, starts the worker, then starts the head and follows readiness. SSH allocates a terminal for worker sudo prompts when run interactively.
+
+```bash
+python3 ~/spark-native.py start --peers 192.0.2.2 --vision --pool-tokens 1499136 --check
+python3 ~/spark-native.py start --peers 192.0.2.2 --vision --pool-tokens 1499136
+```
+
+Alternatively, put the workers in a private file on the head. Use one destination per line, in rank order starting with rank 1. Omit the head. Blank lines and `#` comments are allowed. The launcher only reads the file when you pass `--config`.
+
+```bash
+mkdir -p ~/.config/spark-native
+printf '%s\n' '192.0.2.2' > ~/.config/spark-native/peers.conf
+python3 ~/spark-native.py start --config ~/.config/spark-native/peers.conf --vision --pool-tokens 1499136
+```
+
+Each worker checks its own rank, runtime files, available memory and optional attic loan. The launcher compares the rank count, rendezvous, context, effective pool and selected engine settings before dispatch. It forwards the pool override and keeps vision on the head. It never copies a plan, key or secret over SSH. A successful check cannot guarantee GPU readiness or sudo access.
+
+If a command fails while starting the services, the launcher attempts to stop only units tagged with this launch ID. Cleanup does not flush caches. A lost connection can prevent cleanup. Once the head starts following logs, Ctrl-C detaches. If readiness fails later, inspect `tf-native.service` on each host. The `stop` command stays local.
+
+**Rank counts.** The launcher accepts up to seven destinations, ordered by rank. This fork's [configuration](../scripts/config.sh) and [Engram preparation](../scripts/prepare.sh) build **two ranks**, so use exactly one worker with those captures. Listing more addresses cannot repartition the weights. Four or eight ranks require independently prepared compatible model assets, engine, network and captures. Give each additional worker its own rank string with `tf-dsv41` and `follow` in its private `HOSTS` entry. The pool increment is 256 tokens per rank. The pinned engine's [native prefill checks](https://github.com/ashhart/TensorFold/blob/83b5b7f186570f74066f31454b43f499d54a8628/zig/src/families/deepseek_v41/block_admission.zig) exclude the default native prefill profile at eight ranks for this model. Only launcher behavior has been simulated at larger sizes.
+
+### Update both copies from the head
+
+For existing private launchers in `~/spark-native.py`, run [update-launcher.py](update-launcher.py) from a clean, updated checkout of this fork on the head. Replace the example with the worker's SSH destination. The helper sends the adjacent public launcher to the worker. It preserves each host's own literal `HOSTS` dictionary and backs up each changed file beside it. Other local code edits remain in the backup. It leaves services and capture files alone. If a host fails, correct the error and rerun before launching.
+
+```bash
+python3 native/update-launcher.py login@192.0.2.2
+```
+
+### Start locally
+
+Without `--peers` or `--config`, startup is still local. Start the **worker** first, then the **head** in a second terminal. Use this command on each host.
 
 ```bash
 python3 spark-native.py start

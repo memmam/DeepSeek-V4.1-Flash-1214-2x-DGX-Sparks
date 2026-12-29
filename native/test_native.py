@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import sys
 import tempfile
 import time
@@ -70,7 +71,8 @@ class NativeTest(unittest.TestCase):
 
     def test_pool_override(self):
         # Exercise both halves of systemd-run with no real service or GPU.
-        env = dict(TF_TP_RANK="1", TF_TP_MASTER="peer", TF_TP_PORT="29571",
+        env = dict(TF_TP_RANK="1", TF_TP_WORLD="2", TF_COMM_BACKEND="roce",
+                   TF_TP_MASTER="peer", TF_TP_PORT="29571",
                    TF_TP_ROCE_HCA="test", TF_DSV41_CONTEXT="1048576",
                    TF_DSV41_POOL_TOKENS="1572864", TF_CUDA_CARVEOUT="1",
                    TF_CUDA_CARVEOUT_SOURCE="daemon", TF_CUDA_CARVEOUT_MIB="510")
@@ -104,6 +106,213 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(result["TF_DSV41_CONTEXT"], "1048576")
             self.assertEqual(result["TF_CUDA_CARVEOUT_MIB"], "512")
             self.assertEqual(launcher.PLAN.read_text(), plan)
+
+
+class GroupTest(unittest.TestCase):
+    """Run the actual coordinator and remote CLI in one process with fake SSH and units."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.me = 0
+        self.names = ["spark-head"] + [f"worker-{i}" for i in range(1, 8)]
+        self.peers = [f"login@192.0.2.{i}" for i in range(1, 8)]
+        self.hosts = {name: (str(i), "tf-dsv41", "follow") for i, name in enumerate(self.names)}
+        self.hosts[self.names[0]] = ("0", "tensorfold-dsv41", "serve")
+        self.mock(launcher, "HOSTS", self.hosts)
+        self.mock(launcher.socket, "gethostname", side_effect=lambda: self.names[self.me])
+        self.mock(Path, "home", return_value=self.root)
+        pwd = unittest.mock.Mock()
+        pwd.getpwuid.return_value.pw_dir = str(self.root)
+        self.enterContext(patch.dict(sys.modules, {"pwd": pwd}))
+        self.mock(os, "getuid", return_value=1000, create=True)
+        self.mock(os, "umask")
+        self.mock(launcher, "PLAN", self.root / "0.json")
+        self.mock(launcher, "check")
+        self.mock(launcher, "unit_options", side_effect=lambda *_: [])
+        self.mock(launcher, "available", return_value=120 << 20)
+        self.mock(launcher, "vision_unit", return_value=["mock-vision"])
+        self.logs = self.mock(launcher, "startup_logs")
+        self.mock(launcher.sp, "run", side_effect=self.run_command)
+        self.mock(launcher.sp, "check_output", side_effect=self.show)
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        self.calls, self.units, self.stopped = [], {}, []
+        self.fail = None
+        self.plans(2)
+
+    def mock(self, owner, name, *args, **kw):
+        return self.enterContext(patch.object(owner, name, *args, **kw))
+
+    def plans(self, world):
+        for rank in range(world):
+            env = dict(TF_TP_WORLD=str(world), TF_TP_RANK=str(rank), TF_COMM_BACKEND="roce",
+                       TF_TP_MASTER="192.0.2.200", TF_TP_PORT="29571", TF_DSV41_POOL_TOKENS="1572864",
+                       TF_RANK_SECRET_FILE="/private/do-not-send", TF_TP_ROCE_HCA=f"nic-{rank}")
+            (self.root / f"{rank}.json").write_text(json.dumps([["rank"], env]))
+
+    def show(self, argv, **kw):
+        if argv[4] == "ActiveState":
+            return "active" if self.me in self.units else "inactive"
+        self.assertEqual(argv[4], "Description")
+        return self.units.get(self.me, "")
+
+    def run_command(self, argv, **kw):
+        self.assertTrue(kw["check"])
+        self.calls.append((self.me, argv))
+        if argv[0] == "ssh":
+            self.assertEqual(self.me, 0)
+            self.assertEqual(argv[-3], "--")
+            parts = shlex.split(argv[-1])
+            self.assertEqual(parts[:4], ["exec", "python3", "-I", "$HOME/spark-native.py"])
+            self.assertNotIn("do-not-send", argv[-1])
+            self.assertNotIn("--vision", parts)
+            self.assertIn("-T" if "--check" in parts else "-t", argv)
+            self.me = 1 + self.peers.index(argv[-2])
+            try:
+                with patch.object(launcher, "PLAN", self.root / f"{self.me}.json"):
+                    launcher.cli(parts[4:])
+            finally:
+                self.me = 0
+        elif argv[:2] == ["sudo", "systemd-run"]:
+            if self.fail == self.me:
+                self.units[self.me] = "unrelated"
+                raise launcher.sp.CalledProcessError(1, argv)
+            self.units[self.me] = next(v.split("=", 1)[1] for v in argv if v.startswith("--description="))
+        elif argv == ["sudo", "-n", "systemctl", "stop", "tf-native.service"]:
+            self.stopped.append(self.me)
+            del self.units[self.me]
+        elif argv == ["mock-vision"]:
+            self.assertEqual(self.me, 0)
+        else:
+            self.assertEqual(argv, ["sudo", "-v"])
+
+    def test_peer_lists(self):
+        for targets in ([], self.peers + ["extra"], ["-v"], ["user@-p"], ["user@@name"],
+                        ["a;b"], ["a b"], ["bad\nname"], ["user@host", "HOST"],
+                        ["2001:db8::1", "2001:0db8::1"], ["192.0.2.999"]):
+            with self.subTest(targets=targets), self.assertRaises(SystemExit):
+                launcher.peer_list(targets, None)
+        self.assertEqual(launcher.peer_list(["worker", "user@2001:db8::2"], None),
+                         ("worker", "user@2001:db8::2"))
+        for args in (["stop", "--peers", "w"], ["start", "--config", "a", "--peers", "b"],
+                     ["capture", "--check"], ["start", "--launch-id", "x"]):
+            with self.assertRaises(SystemExit):
+                launcher.cli(args)
+        self.assertEqual(self.calls, [])
+
+    def test_config_preflight_only(self):
+        config = self.root / "peers.conf"
+        config.write_text("# SSH destinations\n\n  " + self.peers[0] + "  # rank one\n")
+        launcher.cli(["start", "--check", "--config", str(config), "--vision"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("--check", self.calls[0][1][-1])
+        self.assertEqual(self.units, {})
+        self.logs.assert_not_called()
+        config.write_text(" # no workers\n")
+        with self.assertRaises(SystemExit):
+            launcher.cli(["start", "--config", str(config)])
+
+    def test_start_pair(self):
+        before = launcher.PLAN.read_bytes()
+        launcher.cli(["start", "--peers", self.peers[0], "--vision", "--pool-tokens", "1499136"])
+        starts = [(rank, args) for rank, args in self.calls if "systemd-run" in args]
+        self.assertEqual([rank for rank, _ in starts], [1, 0])
+        self.assertEqual(self.units[0], self.units[1])
+        for rank, args in starts:
+            self.assertEqual(args[args.index("--pool-tokens") + 1], "1499136")
+            self.assertEqual(any("TF_DSV41_VISION_ADDR=" in s for s in args), rank == 0)
+            expected = json.loads(args[args.index("--expect") + 1])
+            self.assertEqual(expected["TF_TP_RANK"], str(rank))
+            self.assertEqual(expected["TF_DSV41_POOL_TOKENS"], "1499136")
+        self.assertEqual(self.calls[-1], (0, ["mock-vision"]))
+        self.logs.assert_called_once_with(["rank"], False, True)
+        self.assertEqual(launcher.PLAN.read_bytes(), before)
+
+    def test_world_and_rank_order(self):
+        with self.assertRaisesRegex(SystemExit, "TP2"):
+            launcher.cli(["start", "--peers", *self.peers])
+        self.assertFalse(self.calls)
+        self.plans(8)
+        with self.assertRaisesRegex(SystemExit, "multiple of 2048"):
+            launcher.cli(["start", "--peers", *self.peers, "--pool-tokens", "512"])
+        with self.assertRaisesRegex(SystemExit, "TF_TP_RANK"):
+            launcher.cli(["start", "--peers", *reversed(self.peers)])
+        self.assertFalse(self.units)
+        launcher.cli(["start", "--peers", *self.peers])
+        self.assertEqual(list(self.units), [1, 2, 3, 4, 5, 6, 7, 0])
+
+    def test_reject_mismatched_or_busy_peer_before_dispatch(self):
+        self.plans(4)
+        path = self.root / "3.json"
+        saved = path.read_text()
+        for field in ("TF_TP_WORLD", "TF_TP_PORT", "TF_TP_MASTER", "TF_DSV41_POOL_TOKENS"):
+            cmd, env = json.loads(saved)
+            env[field] = "2"
+            path.write_text(json.dumps([cmd, env]))
+            with self.assertRaisesRegex(SystemExit, field):
+                launcher.cli(["start", "--peers", *self.peers[:3]])
+        path.write_text(saved)
+        self.units[3] = "old"
+        with self.assertRaisesRegex(SystemExit, "not stopped"):
+            launcher.cli(["start", "--peers", *self.peers[:3]])
+        self.assertTrue(all(argv[0] == "ssh" and "--check" in argv[-1] for _, argv in self.calls))
+
+    def test_rollback_only_this_launch(self):
+        self.plans(4)
+        self.fail = 3
+        with self.assertRaisesRegex(SystemExit, "Command failed on"):
+            launcher.cli(["start", "--peers", *self.peers[:3]])
+        self.assertEqual(self.stopped, [2, 1])
+        self.assertEqual(self.units, {3: "unrelated"})
+        self.logs.assert_not_called()
+
+    def test_head_failure_and_detach(self):
+        self.fail = 0
+        with self.assertRaises(launcher.sp.CalledProcessError):
+            launcher.cli(["start", "--peers", self.peers[0]])
+        self.assertEqual(self.stopped, [1])
+        self.units.clear()
+        self.fail = None
+        self.logs.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            launcher.cli(["start", "--peers", self.peers[0]])
+        self.assertEqual(list(self.units), [1, 0])
+
+    def test_changed_plan_rejected_inside_service(self):
+        launcher.cli(["start", "--peers", self.peers[0]])
+        argv = next(args for rank, args in self.calls if rank == 0 and "systemd-run" in args)
+        cmd, env = json.loads(launcher.PLAN.read_text())
+        env["TF_TP_PORT"] = "29572"
+        launcher.PLAN.write_text(json.dumps([cmd, env]))
+        with self.assertRaisesRegex(SystemExit, "TF_TP_PORT"):
+            launcher.cli(argv[argv.index(launcher.SCRIPT) + 1:])
+
+    def test_update_preserves_each_mapping_and_backup(self):
+        path = Path(__file__).with_name("update-launcher.py")
+        spec = importlib.util.spec_from_file_location("update", path)
+        update = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(update)
+        source = Path(launcher.SCRIPT).read_bytes()
+        for i in (0, 1):
+            home = self.root / str(i)
+            home.mkdir()
+            script = home / "spark-native.py"
+            mapping = f'HOSTS = {{"local-{i}": ("{i}", "test", "test")}}'.encode()
+            old = b"# previous\n" + mapping + b"\n"
+            script.write_bytes(old)
+            for _ in range(2):
+                with patch.object(Path, "home", return_value=home), patch.object(
+                        sys, "stdin", io.TextIOWrapper(io.BytesIO(source))):
+                    exec(update.INSTALL, {})
+            self.assertIn(mapping, script.read_bytes())
+            self.assertIn(b'"--peers"', script.read_bytes())
+            backup, = home.glob("*.previous")
+            self.assertEqual(backup.read_bytes(), old)
+            script.write_bytes(b"# no pins")
+            with patch.object(Path, "home", return_value=home), patch.object(
+                    sys, "stdin", io.TextIOWrapper(io.BytesIO(source))), self.assertRaises(SystemExit):
+                exec(update.INSTALL, {})
+            self.assertEqual(script.read_bytes(), b"# no pins")
 
 
 class StopTest(unittest.TestCase):
