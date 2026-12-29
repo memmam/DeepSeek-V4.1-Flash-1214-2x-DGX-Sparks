@@ -136,7 +136,9 @@ class GroupTest(unittest.TestCase):
         self.mock(launcher.sp, "check_output", side_effect=self.show)
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
-        self.calls, self.units, self.stopped = [], {}, []
+        self.calls, self.units, self.stopped, self.flushed = [], {}, [], []
+        self.mock(launcher, "memory_snapshot", return_value={"MemFree": 1024})
+        self.fail_flush = None
         self.fail = None
         self.plans(2)
 
@@ -181,7 +183,12 @@ class GroupTest(unittest.TestCase):
         elif argv == ["sudo", "-n", "systemctl", "stop", "tf-native.service"]:
             self.stopped.append(self.me)
             del self.units[self.me]
-        elif argv == ["mock-vision"]:
+        elif argv == ["sudo", "-n", "sysctl", "-w", "vm.drop_caches=2"]:
+            self.assertNotIn(self.me, self.units)
+            self.flushed.append(self.me)
+            if self.me == self.fail_flush:
+                raise launcher.sp.CalledProcessError(1, argv)
+        elif argv[0] == "mock-vision":
             self.assertEqual(self.me, 0)
         else:
             self.assertEqual(argv, ["sudo", "-v"])
@@ -194,7 +201,8 @@ class GroupTest(unittest.TestCase):
                 launcher.peer_list(targets, None)
         self.assertEqual(launcher.peer_list(["worker", "user@2001:db8::2"], None),
                          ("worker", "user@2001:db8::2"))
-        for args in (["stop", "--peers", "w"], ["start", "--config", "a", "--peers", "b"],
+        for args in (["logs", "--peers", "w"], ["start", "--config", "a", "--peers", "b"],
+                     ["start", "--no-flush"], ["stop", "--vision"], ["stop", "--pool-tokens", "512"],
                      ["capture", "--check"], ["start", "--launch-id", "x"]):
             with self.assertRaises(SystemExit):
                 launcher.cli(args)
@@ -224,7 +232,7 @@ class GroupTest(unittest.TestCase):
             expected = json.loads(args[args.index("--expect") + 1])
             self.assertEqual(expected["TF_TP_RANK"], str(rank))
             self.assertEqual(expected["TF_DSV41_POOL_TOKENS"], "1499136")
-        self.assertEqual(self.calls[-1], (0, ["mock-vision"]))
+        self.assertEqual(self.calls[-1], (0, ["mock-vision", "--description=" + self.units[0]]))
         self.logs.assert_called_once_with(["rank"], False, True)
         self.assertEqual(launcher.PLAN.read_bytes(), before)
 
@@ -286,6 +294,81 @@ class GroupTest(unittest.TestCase):
         launcher.PLAN.write_text(json.dumps([cmd, env]))
         with self.assertRaisesRegex(SystemExit, "TF_TP_PORT"):
             launcher.cli(argv[argv.index(launcher.SCRIPT) + 1:])
+
+    def test_managed_start_stop_without_flush(self):
+        tag = "spark-native-" + "a" * 32
+        group = ["--peers", self.peers[0], "--launch-id", tag]
+        launcher.cli(["start", *group, "--vision", "--pool-tokens", "1499136"])
+        self.assertEqual(self.units, {0: tag, 1: tag})
+        self.logs.assert_called_once()
+        launcher.cli(["stop", *group, "--check", "--no-flush"])
+        self.assertFalse(self.stopped)
+        self.assertFalse(self.flushed)
+        with patch.object(launcher, "wait_for_loan") as wait:
+            launcher.cli(["stop", *group, "--no-flush"])
+            self.assertEqual(wait.call_count, 2)
+        self.assertEqual(self.stopped, [0, 1])
+        self.assertFalse(self.flushed)
+        launcher.memory_snapshot.assert_not_called()
+
+    def test_stop_after_peer_exit_still_flushes_both(self):
+        self.units[0] = "old"
+        config = self.root / "workers.conf"
+        config.write_text(self.peers[0] + "  # worker\n")
+        launcher.cli(["stop", "--config", str(config)])
+        self.assertEqual(self.stopped, [0])
+        self.assertEqual(self.flushed, [0, 1])
+        self.assertEqual(launcher.memory_snapshot.call_count, 4)
+
+    def test_stop_checks_every_peer_before_changes(self):
+        self.plans(4)
+        self.units = {i: "old" for i in range(4)}
+        for targets in ([self.peers[0]], [self.peers[i] for i in (0, 2, 1)]):
+            with self.assertRaises(SystemExit):
+                launcher.cli(["stop", "--peers", *targets])
+        file = self.root / "3.json"
+        cmd, env = json.loads(file.read_text())
+        env["TF_TP_MASTER"] = "other"
+        file.write_text(json.dumps([cmd, env]))
+        with self.assertRaisesRegex(SystemExit, "rendezvous"):
+            launcher.cli(["stop", "--peers", *self.peers[:3]])
+        self.assertFalse(self.stopped)
+        self.assertFalse(self.flushed)
+        self.assertTrue(all(cmd[0] == "ssh" and "--check" in cmd[-1] for _, cmd in self.calls))
+
+    def test_stop_visits_remaining_hosts_after_failure(self):
+        self.plans(4)
+        self.units = {i: "old" for i in range(4)}
+        self.fail_flush = 2
+        with self.assertRaisesRegex(SystemExit, "Incomplete shutdown"):
+            launcher.cli(["stop", "--peers", *self.peers[:3]])
+        self.assertEqual(self.stopped, [0, 1, 2, 3])
+        self.assertEqual(self.flushed, self.stopped)
+
+    def test_managed_stop_refuses_replacement(self):
+        tag = "spark-native-" + "b" * 32
+        self.units = {0: tag, 1: "someone-else"}
+        with self.assertRaisesRegex(SystemExit, "different launch"):
+            launcher.cli(["stop", "--peers", self.peers[0], "--launch-id", tag])
+        self.assertFalse(self.stopped)
+        self.assertFalse(self.flushed)
+
+    def test_benchmark_readiness_failure_rolls_back_without_flush(self):
+        self.logs.side_effect = SystemExit("no API")
+        with self.assertRaisesRegex(SystemExit, "no API"):
+            launcher.cli(["start", "--peers", self.peers[0], "--launch-id", "spark-native-" + "1" * 32])
+        self.assertEqual(self.stopped, [0, 1])
+        self.assertFalse(self.flushed)
+
+    def test_stop_missing_plans_and_seven_workers(self):
+        self.plans(8)
+        launcher.PLAN.unlink()
+        (self.root / "7.json").unlink()
+        self.mock(launcher, "SOCK", self.root / "attic.sock")
+        self.units = {i: "old" for i in range(8)}
+        launcher.cli(["stop", "--peers", *self.peers, "--no-flush"])
+        self.assertEqual(self.stopped, list(range(8)))
+        self.assertFalse(self.flushed)
 
     def test_update_preserves_each_mapping_and_backup(self):
         path = Path(__file__).with_name("update-launcher.py")
@@ -387,6 +470,27 @@ class StopTest(unittest.TestCase):
         self.states = {"tf-native.service": "inactive"}
         launcher.cli(["stop"])
         self.assertEqual([c.args[0] for c in self.run.call_args_list], [self.auth, self.flush])
+
+    def test_local_no_flush_still_waits_for_fresh_attic_and_stops_vision(self):
+        self.loan(999, lent=512)
+
+        def returned(seconds):
+            self.clock.return_value += seconds
+            self.loan(1001)
+
+        self.sleep.side_effect = returned
+        launcher.cli(["stop", "--no-flush"])
+        self.sleep.assert_called_once_with(1)
+        self.assertTrue(all(v == "inactive" for v in self.states.values()))
+        self.assertEqual(self.run.call_count, 3)
+        self.stats.assert_not_called()
+        self.assertNotIn(self.flush, [c.args[0] for c in self.run.call_args_list])
+
+    def test_local_check_is_read_only(self):
+        launcher.cli(["stop", "--check"])
+        self.run.assert_not_called()
+        self.stats.assert_not_called()
+        self.sleep.assert_not_called()
 
     def test_worker_waits_for_attic_even_if_plan_was_removed(self):
         launcher.socket.gethostname.return_value = "spark-worker"

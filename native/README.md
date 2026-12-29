@@ -73,7 +73,7 @@ python3 ~/spark-native.py start --config ~/.config/spark-native/peers.conf --vis
 
 Each worker checks its own rank, runtime files, available memory and optional attic loan. The launcher compares the rank count, rendezvous, context, effective pool and selected engine settings before dispatch. It forwards the pool override and keeps vision on the head. It never copies a plan, key or secret over SSH. A successful check cannot guarantee GPU readiness or sudo access.
 
-If a command fails while starting the services, the launcher attempts to stop only units tagged with this launch ID. Cleanup does not flush caches. A lost connection can prevent cleanup. Once the head starts following logs, Ctrl-C detaches. If readiness fails later, inspect `tf-native.service` on each host. The `stop` command stays local.
+If a command fails while starting the services, the launcher attempts to stop only units tagged with this launch ID. Cleanup does not flush caches. A lost connection can prevent cleanup. For manual starts, Ctrl-C detaches once the head starts following logs. If readiness fails later, inspect `tf-native.service` on each host.
 
 **Rank counts.** The launcher accepts up to seven destinations, ordered by rank. This fork's [configuration](../scripts/config.sh) and [Engram preparation](../scripts/prepare.sh) build **two ranks**, so use exactly one worker with those captures. Listing more addresses cannot repartition the weights. Four or eight ranks require independently prepared compatible model assets, engine, network and captures. Give each additional worker its own rank string with `tf-dsv41` and `follow` in its private `HOSTS` entry. The pool increment is 256 tokens per rank. The pinned engine's [native prefill checks](https://github.com/ashhart/TensorFold/blob/83b5b7f186570f74066f31454b43f499d54a8628/zig/src/families/deepseek_v41/block_admission.zig) exclude the default native prefill profile at eight ranks for this model. Only launcher behavior has been simulated at larger sizes.
 
@@ -97,19 +97,24 @@ The worker command returns after launching its unit. The head follows only the c
 
 ### Stop and reclaim memory
 
-Run this command as your regular login on **each Spark**, even if its rank has already exited. It operates locally and asks for sudo credentials up front if needed.
+From rank 0, use the same ordered worker list as for startup. Choose one of these alternatives. The first leaves both hosts' caches in place for the next load. The second requests a flush on both.
 
 ```bash
-python3 spark-native.py stop
+python3 ~/spark-native.py stop --peers 192.0.2.2 --no-flush
+python3 ~/spark-native.py stop --peers 192.0.2.2
 ```
 
-The command stops the local rank and the head's optional vision sidecar. If the launch plan uses spark-attic, it waits up to 60 seconds for a new status report showing zero lent and draining MiB. If the plan is missing or unreadable, the presence of the attic socket or status file triggers the same check. The launcher checks the services again before running `sudo -n sysctl -w vm.drop_caches=2` once.
+You can replace `--peers 192.0.2.2` with `--config ~/.config/spark-native/peers.conf` in either command. Add `--check` to validate the targets without stopping services, waiting for loans or flushing caches.
 
-If shutdown fails, a service restarts, or attic cannot confirm the return, the launcher skips the flush. A failed sysctl also returns an error. Correct the reported problem and rerun `stop` on that host.
+The launcher checks the rank order and available plan details before making changes. It stops the head and its optional vision service first. It visits every worker even if the peer exit already stopped its service. Each host asks for sudo credentials if needed. When spark-attic is enabled, both modes wait up to 60 seconds for a fresh status report with zero lent and draining MiB and recheck that the services are down. A missing plan falls back to the private hostname binding and local attic files.
+
+With `--no-flush`, shutdown ends there. Otherwise each host runs `sudo -n sysctl -w vm.drop_caches=2` once. For a fresh-boot and reload comparison, apply `--no-flush` when ending the **fresh** run. Reboot separately for the pair that uses the default flush.
+
+If a worker is unreachable during preflight, the group stays unchanged. Once shutdown starts, a failure on one host does not skip the remaining workers. A failed service check, loan check or sysctl returns an error. Check the reported hosts before reloading. To finish locally, run `python3 ~/spark-native.py stop` or `python3 ~/spark-native.py stop --no-flush` on each unfinished host, using the same cache policy.
 
 **The flush is host-wide.** It requests reclamation from kernel caches including NVIDIA's reusable memory pools and filesystem metadata. It leaves pooling enabled and omits the page-cache drop flag. Other workloads may need to rebuild cached metadata. The report shows before and after values for free, available and non-slab reclaimable memory. Some freed pages were already counted as available.
 
-For a comparison without the flush, use `sudo systemctl stop tf-native.service` on each running rank. The vision sidecar is bound to the head unit. Stop both ranks before returning to Docker or swapping binaries. These transient units do not autostart after reboot.
+Stop both ranks before returning to Docker or swapping binaries. These transient units do not autostart after reboot.
 
 ### Optional vision on the head
 
