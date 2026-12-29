@@ -71,6 +71,7 @@ class NativeTest(unittest.TestCase):
 
     def test_pool_override(self):
         # Exercise both halves of systemd-run with no real service or GPU.
+        self.start_patch(patch.object(os, "isatty", return_value=True))
         env = dict(TF_TP_RANK="1", TF_TP_WORLD="2", TF_COMM_BACKEND="roce",
                    TF_TP_MASTER="peer", TF_TP_PORT="29571",
                    TF_TP_ROCE_HCA="test", TF_DSV41_CONTEXT="1048576",
@@ -119,6 +120,7 @@ class GroupTest(unittest.TestCase):
         self.hosts = {name: (str(i), "tf-dsv41", "follow") for i, name in enumerate(self.names)}
         self.hosts[self.names[0]] = ("0", "tensorfold-dsv41", "serve")
         self.mock(launcher, "HOSTS", self.hosts)
+        self.tty = self.mock(os, "isatty", return_value=True)
         self.mock(launcher.socket, "gethostname", side_effect=lambda: self.names[self.me])
         self.mock(Path, "home", return_value=self.root)
         pwd = unittest.mock.Mock()
@@ -207,6 +209,26 @@ class GroupTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 launcher.cli(args)
         self.assertEqual(self.calls, [])
+
+    def test_detached_stock_launcher_never_attempts_authentication(self):
+        self.tty.return_value = False
+        tag = "spark-native-" + "a" * 32
+        batch = ["--peers", self.peers[0], "--launch-id", tag]
+        self.units = {0: tag, 1: tag}
+        for args in (["start", *batch, "--vision", "--pool-tokens", "1499136"],
+                     ["stop", *batch, "--no-flush"], ["start"], ["stop"],
+                     ["_cancel", "--launch-id", tag], ["logs"], ["capture"], ["vision-setup"]):
+            with self.subTest(action=args[0]), self.assertRaisesRegex(SystemExit, "terminal"):
+                launcher.cli(args)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.units, {0: tag, 1: tag})
+
+    def test_detached_read_only_checks(self):
+        self.tty.return_value = False
+        for action in ("start", "stop"):
+            launcher.cli([action, "--peers", self.peers[0], "--check"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertTrue(all(cmd[0] == "ssh" and "--check" in cmd[-1] for _, cmd in self.calls))
 
     def test_config_preflight_only(self):
         config = self.root / "peers.conf"
@@ -391,6 +413,22 @@ class GroupTest(unittest.TestCase):
             self.assertIn(b'"--peers"', script.read_bytes())
             backup, = home.glob("*.previous")
             self.assertEqual(backup.read_bytes(), old)
+            private = old + b"CONTROL = ['/usr/bin/sudo', '-kn', '/usr/local/sbin/spark-native-ctl']\n"
+            script.write_bytes(private)
+            with patch.object(Path, "home", return_value=home), patch.object(
+                    sys, "stdin", io.TextIOWrapper(io.BytesIO(source))):
+                exec(update.INSTALL, {})
+            self.assertEqual(script.read_bytes(), private)
+            self.assertEqual(list(home.glob("*.previous")), [backup])
+            before = home / "spark-native.py.before-sudo"
+            before.write_bytes(old)
+            script.write_bytes(old)
+            with patch.object(Path, "home", return_value=home), patch.object(
+                    sys, "stdin", io.TextIOWrapper(io.BytesIO(source))), self.assertRaises(SystemExit):
+                exec(update.INSTALL, {})
+            self.assertEqual(script.read_bytes(), old)
+            self.assertEqual(before.read_bytes(), old)
+            before.unlink()
             script.write_bytes(b"# no pins")
             with patch.object(Path, "home", return_value=home), patch.object(
                     sys, "stdin", io.TextIOWrapper(io.BytesIO(source))), self.assertRaises(SystemExit):
@@ -400,6 +438,7 @@ class GroupTest(unittest.TestCase):
 
 class StopTest(unittest.TestCase):
     def setUp(self):
+        self.mock(os, "isatty", return_value=True)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)

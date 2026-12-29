@@ -539,6 +539,20 @@ def main(action, vision=False, pool_tokens=None, peers=(), verify=False, expecte
             "The systemd paths require a home directory without whitespace or percent signs.")
     worker = HOSTS[host][0] != "0"
     require(not peers or not worker, "Only rank 0 can control peers.")
+    # A failed sudo conversation can count towards pam_faillock even when
+    # no password was entered. Reject before contacting workers or sudo.
+    # The optional local installer defines CONTROL and replaces the prompt
+    # sites with noninteractive calls to the restricted helper.
+    if verify and not globals().get("CONTROL"):
+        print(f"{host}: checking the plan only. This launcher requires a terminal for {action}.",
+              file=sys.stderr)
+    if not verify and not os.isatty(0):
+        if action in ("capture", "vision-setup"):
+            sys.exit(f"{host}: {action} needs an interactive terminal.")
+        if action in ("start", "stop", "logs", "_cancel"):
+            require(globals().get("CONTROL"),
+                    f"{host}: no terminal and no passwordless launcher. "
+                    "Set up passwordless controls interactively before a detached job.")
     if action == "_cancel":
         return cancel_launch(tag)
     require(not worker or not (vision or action.startswith("vision-")),

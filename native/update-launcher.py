@@ -25,6 +25,12 @@ new, count = re.subn(pattern, lambda _: mapping, data)
 if count != 1 or b'"--peers"' not in new or path.is_symlink():
     sys.exit("Check the launcher files.")
 compile(new, str(path), "exec")
+if re.search(rb"(?m)^CONTROL\s*=.*spark-native-ctl", old):
+    print("Keeping locally configured passwordless launcher:", path)
+    new = old
+elif path.with_name("spark-native.py.before-sudo").exists():
+    sys.exit("Unpatched launcher with a passwordless setup backup. "
+             "Run spark-sudo-setup.py interactively on this host before updating.")
 if new != old:
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".spark-native-", delete=False) as f:
         f.write(new)
