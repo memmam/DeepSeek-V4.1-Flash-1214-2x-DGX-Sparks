@@ -6,6 +6,7 @@ Optional: run vision-setup on the head once with the Mia checkout present.
 Start locally as before, or run start --peers TARGET ... on rank 0.
 Use start --config FILE for one SSH target per line in rank order.
 Only the head starts vision. Coordinated starts forward --pool-tokens to every worker.
+Use --vision for on-demand weights or --preload-vision to keep them resident.
 Stop locally or with the same --peers or --config. Add --no-flush to skip vm.drop_caches=2.
 Ctrl-C detaches logs only.
 """
@@ -272,7 +273,7 @@ def unit_options(env, uid):
     return ["--property=" + p for p in props]
 
 
-def vision_unit(cmd, env, uid, setup=False):
+def vision_unit(cmd, env, uid, setup=False, *, preload=False):
     # Run only Mia's encoder in this venv. Do not mix its CUDA libraries with the rank's.
     require(ENCODER.is_file(), f"Missing {ENCODER}")
     require((Path(cmd[2]) / "model.safetensors.index.json").is_file(),
@@ -293,7 +294,7 @@ def vision_unit(cmd, env, uid, setup=False):
             "-p", "ProtectSystem=strict", "-p", "PrivateTmp=yes", "--setenv=HOME=/tmp",
             "-p", "InaccessiblePaths=" + " ".join("-" + p for p in hidden),
             "--setenv=MALLOC_ARENA_MAX=2", "--setenv=MALLOC_MMAP_THRESHOLD_=131072",
-            "--setenv=MALLOC_TRIM_THRESHOLD_=131072", "--setenv=VISION_PRELOAD=0"]
+            "--setenv=MALLOC_TRIM_THRESHOLD_=131072", f"--setenv=VISION_PRELOAD={int(preload)}"]
     py = [str(VISION_PY), "-IBu"]
     if setup:
         # Warm up once in a throwaway service, before disrupting a working text server.
@@ -304,7 +305,8 @@ def vision_unit(cmd, env, uid, setup=False):
     else:
         args += ["--unit=tf-vision", "-p", "BindsTo=tf-native.service", "-p", "After=tf-native.service"]
     return args + py + [str(ENCODER), "--model", cmd[2], "--host", "127.0.0.1",
-                        "--port", str(VISION_PORT), "--idle-unload-s", "60", "--cache-mib", "0"]
+                        "--port", str(VISION_PORT), "--idle-unload-s", "0" if preload else "60",
+                        "--cache-mib", "0"]
 
 
 def api_port(cmd):
@@ -529,7 +531,8 @@ def start_group(peers, env, pool_tokens, verify, launch_head, *, managed_tag=Non
 
 
 def main(action, vision=False, pool_tokens=None, peers=(), verify=False, expected=None, tag=None,
-         no_flush=False):
+         no_flush=False, *, preload_vision=False):
+    vision = vision or preload_vision
     host = socket.gethostname().split(".")[0]
     uid = os.getuid()
     import pwd
@@ -618,7 +621,11 @@ def main(action, vision=False, pool_tokens=None, peers=(), verify=False, expecte
         else:
             require(available() >= 110 * 1048576, "Under 110 GiB available. Stop the running ranks first.")
         if vision:
-            sidecar = vision_unit(cmd, env, uid)
+            sidecar = vision_unit(cmd, env, uid, preload=preload_vision)
+            # A legacy passwordless helper only knows how to start the lazy encoder.
+            # Check this before dispatching any worker, including on --check.
+            if preload_vision and (control := globals().get("CONTROL")):
+                sp.run([*control, "check", "preload"], check=True)
             opts.append(f"--setenv=TF_DSV41_VISION_ADDR=127.0.0.1:{VISION_PORT}")
         if peers or expected is not None or verify:
             for name in (["tf-native", "tf-vision"] if vision else ["tf-native"]):
@@ -697,13 +704,15 @@ def cli(argv):
 
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
-        usage="%(prog)s start [--vision] [--pool-tokens N] [--peers TARGET ... | --config FILE] [--check]\n"
+        usage="%(prog)s start [--vision] [--preload-vision] [--pool-tokens N] [--peers TARGET ... | --config FILE] [--check]\n"
               "       %(prog)s stop [--no-flush] [--peers TARGET ... | --config FILE] [--check]\n"
               "       %(prog)s capture | vision-setup | logs | vision-test",
         epilog="Without peers, start and stop are local. Stop normally runs vm.drop_caches=2 on each host.")
     parser.add_argument("action", choices=("capture", "vision-setup", "start", "stop", "logs", "vision-test",
                                            "_check", "_serve", "_cancel"), metavar="action")
-    parser.add_argument("--vision", action="store_true", help="Start the vision sidecar on the head")
+    parser.add_argument("--vision", action="store_true", help="Start vision on the head with on-demand weights")
+    parser.add_argument("--preload-vision", action="store_true",
+                        help="Enable vision on the head and keep weights loaded until stop (implies --vision)")
     parser.add_argument("--pool-tokens", type=int, metavar="N",
                         help="Override shared KV tokens for one launch (multiple of 256 times the rank count).")
     destinations = parser.add_mutually_exclusive_group()
@@ -717,8 +726,8 @@ def cli(argv):
     parser.add_argument("--expect", help=argparse.SUPPRESS)
     parser.add_argument("--launch-id", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.vision and args.action != "start":
-        parser.error("--vision is only valid with start")
+    if (args.vision or args.preload_vision) and args.action != "start":
+        parser.error("--vision and --preload-vision are only valid with start")
     if args.pool_tokens is not None and args.action not in ("start", "_serve"):
         parser.error("--pool-tokens is only valid with start")
     group = bool(args.peers) or args.config is not None
@@ -729,7 +738,7 @@ def cli(argv):
     if args.launch_id is not None and not re.fullmatch("spark-native-[0-9a-f]{32}", args.launch_id):
         parser.error("Invalid launch ID")
     if args.expect is not None:
-        if (args.action not in ("start", "stop", "_serve") or args.vision or group
+        if (args.action not in ("start", "stop", "_serve") or args.vision or args.preload_vision or group
                 or (args.action == "start" and not args.check and not args.launch_id)
                 or (args.action == "_serve" and args.launch_id)):
             parser.error("Invalid internal rank request")
@@ -739,7 +748,7 @@ def cli(argv):
     elif not group and (args.action == "_cancel") != bool(args.launch_id):
         parser.error("Invalid internal cleanup request")
     main(args.action, args.vision, args.pool_tokens, peer_list(args.peers, args.config),
-         args.check, args.expect, args.launch_id, args.no_flush)
+         args.check, args.expect, args.launch_id, args.no_flush, preload_vision=args.preload_vision)
 
 
 if __name__ == "__main__":

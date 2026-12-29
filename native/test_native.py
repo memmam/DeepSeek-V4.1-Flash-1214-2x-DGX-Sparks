@@ -69,6 +69,19 @@ class NativeTest(unittest.TestCase):
         for key in ("TF_CUDA_CARVEOUT_KEY", "TF_DSV41_VISION_ADDR", "API_KEY"):
             self.assertNotIn(key, env)
 
+    def test_vision_weight_residency(self):
+        self.start_patch(patch.object(launcher, "ENCODER", Path(__file__)))
+        self.start_patch(patch.object(launcher, "VISION_PY", Path(sys.executable)))
+        (self.root / "model.safetensors.index.json").touch()
+        cmd = ["rank", "serve", str(self.root)]
+        env = {"TF_RANK_SECRET_FILE": "/private/rank-secret"}
+        for options, enabled, idle in (({}, "0", "60"), ({"preload": True}, "1", "0")):
+            with self.subTest(options=options):
+                args = launcher.vision_unit(cmd, env, 1000, **options)
+                self.assertIn("--setenv=VISION_PRELOAD=" + enabled, args)
+                self.assertEqual(args[args.index("--idle-unload-s") + 1], idle)
+                self.assertEqual(args[args.index("--cache-mib") + 1], "0")
+
     def test_pool_override(self):
         # Exercise both halves of systemd-run with no real service or GPU.
         self.start_patch(patch.object(os, "isatty", return_value=True))
@@ -170,6 +183,7 @@ class GroupTest(unittest.TestCase):
             self.assertEqual(parts[:4], ["exec", "python3", "-I", "$HOME/spark-native.py"])
             self.assertNotIn("do-not-send", argv[-1])
             self.assertNotIn("--vision", parts)
+            self.assertNotIn("--preload-vision", parts)
             self.assertIn("-T" if "--check" in parts else "-t", argv)
             self.me = 1 + self.peers.index(argv[-2])
             try:
@@ -205,6 +219,8 @@ class GroupTest(unittest.TestCase):
                          ("worker", "user@2001:db8::2"))
         for args in (["logs", "--peers", "w"], ["start", "--config", "a", "--peers", "b"],
                      ["start", "--no-flush"], ["stop", "--vision"], ["stop", "--pool-tokens", "512"],
+                     ["stop", "--preload-vision"], ["vision-setup", "--preload-vision"],
+                     ["start", "--check", "--expect", "{}", "--preload-vision"],
                      ["capture", "--check"], ["start", "--launch-id", "x"]):
             with self.assertRaises(SystemExit):
                 launcher.cli(args)
@@ -216,6 +232,7 @@ class GroupTest(unittest.TestCase):
         batch = ["--peers", self.peers[0], "--launch-id", tag]
         self.units = {0: tag, 1: tag}
         for args in (["start", *batch, "--vision", "--pool-tokens", "1499136"],
+                     ["start", *batch, "--preload-vision"],
                      ["stop", *batch, "--no-flush"], ["start"], ["stop"],
                      ["_cancel", "--launch-id", tag], ["logs"], ["capture"], ["vision-setup"]):
             with self.subTest(action=args[0]), self.assertRaisesRegex(SystemExit, "terminal"):
@@ -245,6 +262,7 @@ class GroupTest(unittest.TestCase):
     def test_start_pair(self):
         before = launcher.PLAN.read_bytes()
         launcher.cli(["start", "--peers", self.peers[0], "--vision", "--pool-tokens", "1499136"])
+        self.assertFalse(launcher.vision_unit.call_args.kwargs.get("preload", False))
         starts = [(rank, args) for rank, args in self.calls if "systemd-run" in args]
         self.assertEqual([rank for rank, _ in starts], [1, 0])
         self.assertEqual(self.units[0], self.units[1])
@@ -257,6 +275,38 @@ class GroupTest(unittest.TestCase):
         self.assertEqual(self.calls[-1], (0, ["mock-vision", "--description=" + self.units[0]]))
         self.logs.assert_called_once_with(["rank"], False, True)
         self.assertEqual(launcher.PLAN.read_bytes(), before)
+
+    def test_preload_implies_head_vision(self):
+        tag = "spark-native-" + "a" * 32
+        launcher.cli(["start", "--peers", self.peers[0], "--preload-vision", "--launch-id", tag])
+        self.assertEqual(self.units, {0: tag, 1: tag})
+        launcher.vision_unit.assert_called_once()
+        self.assertTrue(launcher.vision_unit.call_args.kwargs["preload"])
+        for rank, args in self.calls:
+            if "systemd-run" in args:
+                self.assertEqual(any("TF_DSV41_VISION_ADDR=" in arg for arg in args), rank == 0)
+        self.assertEqual(self.calls[-1], (0, ["mock-vision", "--description=" + tag]))
+        self.logs.assert_called_once_with(["rank"], False, True)
+
+    def test_preload_check_and_worker_rejection(self):
+        launcher.cli(["start", "--vision", "--preload-vision", "--check"])
+        self.assertTrue(launcher.vision_unit.call_args.kwargs["preload"])
+        self.me = 1
+        with self.assertRaisesRegex(SystemExit, "rank 0"):
+            launcher.cli(["start", "--preload-vision"])
+        self.assertEqual(self.calls, [])
+
+    def test_old_helper_rejected_before_worker_dispatch(self):
+        self.tty.return_value = False
+        control = ["sudo", "-kn", "test-control"]
+        self.mock(launcher, "CONTROL", control, create=True)
+        for flags in ([], ["--check"]):
+            with self.subTest(flags=flags), patch.object(
+                    launcher.sp, "run", side_effect=launcher.sp.CalledProcessError(1, control)) as run:
+                with self.assertRaises(launcher.sp.CalledProcessError):
+                    launcher.cli(["start", "--preload-vision", "--peers", self.peers[0], *flags])
+                run.assert_called_once_with([*control, "check", "preload"], check=True)
+        self.assertFalse(self.units)
 
     def test_world_and_rank_order(self):
         with self.assertRaisesRegex(SystemExit, "TP2"):

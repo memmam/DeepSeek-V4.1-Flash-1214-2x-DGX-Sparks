@@ -130,7 +130,24 @@ python3 spark-native.py vision-test
 sudo journalctl -b -u tf-vision -n 20 --no-pager
 ```
 
-The encoder listens on 127.0.0.1 port 18950, loads weights on demand and unloads them after 60 idle seconds. The Python process stays alive. The image ordering test passed all 22 cases on the original pair.
+The encoder listens on 127.0.0.1 port 18950. Choose a mode on the head for each launch. Workers always run without an encoder.
+
+| Start option | Weight loading | Idle behavior |
+| --- | --- | --- |
+| Neither flag | Text only | No encoder service |
+| `--vision` | First image request | The encoder checks every 30 seconds and releases weights after more than 60 seconds idle. The process stays alive. |
+| `--preload-vision` | Before the encoder starts listening | Weights stay resident until the encoder stops. This implies `--vision`. |
+
+For a comparison with the standard Docker pool and preloaded vision on the head, use the following commands from rank 0. Keep clocks, page size, attic configuration and test inputs matched across runs.
+
+```bash
+python3 ~/spark-native.py start --peers 192.0.2.2 --preload-vision --pool-tokens 1572864 --check
+python3 ~/spark-native.py start --peers 192.0.2.2 --preload-vision --pool-tokens 1572864
+# Run the benchmark after TensorFold reports vision ready.
+python3 ~/spark-native.py stop --peers 192.0.2.2 --no-flush
+```
+
+To isolate the effect of vision residency, use the same pool size in both runs and change only the vision flag. Preloading leaves the embedding cache disabled and does not run a synthetic image warmup. The separate `vision-setup` check warms up a temporary process. A passwordless head also needs its installed helper to support preload. The launcher checks that capability before starting workers.
 
 ### KV pool and display memory
 
