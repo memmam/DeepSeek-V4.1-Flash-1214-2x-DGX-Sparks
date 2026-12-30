@@ -6,11 +6,11 @@ The original pair ran a 64 KiB kernel with two RoCE rails, one combined Ethernet
 
 ## Starting from a working Docker recipe
 
-Use this fork's [quick start](../README.md#quick-start) on the head. Use the default container name, set `VISION_ON_WORKER=0` for the optional local encoder, and keep the API private with `HOST=127.0.0.1`. If you want to require [spark-attic](https://github.com/bertholomus/spark-attic), set `SPARK_ATTIC=1` before Docker startup. An automatic launch that skipped attic captures a plan with attic off. Use the default socket and key paths. Verify the engine can serve before continuing.
+Use this fork's [quick start](../README.md#quick-start) on the head. Use the default container name, set `VISION_ON_WORKER=0` to keep the encoder on the head, and keep the API private with `HOST=127.0.0.1`. If you want to require [spark-attic](https://github.com/bertholomus/spark-attic), set `SPARK_ATTIC=1` before Docker startup. An automatic launch that skipped attic captures a plan with attic off. Use the default socket and key paths. Verify the engine can serve before continuing.
 
 Use the same regular login you used for the recipe. It needs access to Docker for capture, sudo for systemd, Python 3 with pidfd support, the NVIDIA driver and userspace libraries, and rdma-core with the mlx5 provider. Install `acl` if the launcher needs temporary access to the attic socket. Keep the recipe checkout on the head. The worker only needs [the launcher](spark-native.py) from this fork. Run these examples from a directory containing the launcher, or copy it to `~/spark-native.py`.
 
-**Already using the native launcher?** [Update both copies from the head](#update-both-copies-from-the-head) and skip to [launch](#launch). Keep your runtime and local plan. Docker is only needed again for a new capture or build.
+**Already using the native launcher?** [Update both copies from the head](#update-both-copies-from-the-head) and skip to [launch](#launch). Keep your runtime and local plan. If you previously served only text, set up vision on the head before starting. Docker is only needed again for a new capture or build.
 
 ### Stage the runtime on both nodes
 
@@ -52,6 +52,18 @@ Now run `./stop.sh` from the recipe root on the head. Leave the prepared data, o
 
 ## Launch
 
+### Set up vision on the head once
+
+Every native start on rank 0 preloads the vision weights and keeps them resident until shutdown. Workers run without an encoder. After capture, with `uv` installed and the original model index available, run this once on the head if you have not already done so.
+
+```bash
+python3 ~/spark-native.py vision-setup
+```
+
+This creates a separate Python 3.13 environment, installs the encoder dependencies and runs a CUDA warmup in a temporary service. The launcher finds the encoder relative to this checkout or in `~/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` when used standalone.
+
+At startup the head sets `VISION_PRELOAD=1` and passes `--idle-unload-s 0` to the encoder on `127.0.0.1:18950`. The embedding cache stays disabled. The launcher waits for both TensorFold and vision to report ready. A passwordless head checks its helper's preload support before starting workers.
+
 ### Start the pair from the head
 
 Install the same launcher revision on both hosts, with each host's private `HOSTS` mapping. Workers use `~/spark-native.py`. Run as the regular recipe user on rank 0. Use a verified SSH destination that works in batch mode. An IP address, an SSH alias or `user@address` works. The destination can use the management network. TensorFold still uses its captured RoCE addresses.
@@ -59,8 +71,8 @@ Install the same launcher revision on both hosts, with each host's private `HOST
 With both services stopped, substitute your worker for the example address. The first command checks the launch without starting services or asking for sudo. The second repeats those checks, starts the worker, then starts the head and follows readiness. SSH allocates a terminal for worker sudo prompts when run interactively.
 
 ```bash
-python3 ~/spark-native.py start --peers 192.0.2.2 --vision --pool-tokens 1499136 --check
-python3 ~/spark-native.py start --peers 192.0.2.2 --vision --pool-tokens 1499136
+python3 ~/spark-native.py start --peers 192.0.2.2 --pool-tokens 1499136 --check
+python3 ~/spark-native.py start --peers 192.0.2.2 --pool-tokens 1499136
 ```
 
 Alternatively, put the workers in a private file on the head. Use one destination per line, in rank order starting with rank 1. Omit the head. Blank lines and `#` comments are allowed. The launcher only reads the file when you pass `--config`.
@@ -68,24 +80,28 @@ Alternatively, put the workers in a private file on the head. Use one destinatio
 ```bash
 mkdir -p ~/.config/spark-native
 printf '%s\n' '192.0.2.2' > ~/.config/spark-native/peers.conf
-python3 ~/spark-native.py start --config ~/.config/spark-native/peers.conf --vision --pool-tokens 1499136
+python3 ~/spark-native.py start --config ~/.config/spark-native/peers.conf --pool-tokens 1499136
 ```
 
 Each worker checks its own rank, runtime files, available memory and optional attic loan. The launcher compares the rank count, rendezvous, context, effective pool and selected engine settings before dispatch. It forwards the pool override and keeps vision on the head. It never copies a plan, key or secret over SSH. A successful check cannot guarantee GPU readiness or sudo access.
 
 The stock launcher needs an interactive terminal for commands that may prompt. Without one it exits before requesting credentials or dispatching work. A failed password prompt can count toward an account lockout even when nobody enters a password. For unattended runs, verify that the restricted passwordless controls are installed on every host. If a check reports that a host requires a terminal, resolve that on the named host before starting a detached batch.
 
-If a command fails while starting the services, the launcher attempts to stop only units tagged with this launch ID. Cleanup does not flush caches. A lost connection can prevent cleanup. For manual starts, Ctrl-C detaches once the head starts following logs. If readiness fails later, inspect `tf-native.service` on each host.
+If a command fails while starting the services, the launcher attempts to stop only units tagged with this launch ID. A lost connection can prevent cleanup. For manual starts, Ctrl-C detaches once the head starts following logs. If readiness fails later, inspect `tf-native.service` on each host and `tf-vision.service` on the head.
 
 **Rank counts.** The launcher accepts up to seven destinations, ordered by rank. This fork's [configuration](../scripts/config.sh) and [Engram preparation](../scripts/prepare.sh) build **two ranks**, so use exactly one worker with those captures. Listing more addresses cannot repartition the weights. Four or eight ranks require independently prepared compatible model assets, engine, network and captures. Give each additional worker its own rank string with `tf-dsv41` and `follow` in its private `HOSTS` entry. The pool increment is 256 tokens per rank. The pinned engine's [native prefill checks](https://github.com/ashhart/TensorFold/blob/83b5b7f186570f74066f31454b43f499d54a8628/zig/src/families/deepseek_v41/block_admission.zig) exclude the default native prefill profile at eight ranks for this model. Only launcher behavior has been simulated at larger sizes.
 
 ### Update both copies from the head
 
-For existing private launchers in `~/spark-native.py`, run [update-launcher.py](update-launcher.py) from a clean, updated checkout of this fork on the head. Replace the example with the worker's SSH destination. The helper sends the adjacent public launcher to the worker. It preserves each host's own literal `HOSTS` dictionary and backs up each changed file beside it. It skips locally patched `spark-native-ctl` launchers to preserve their passwordless setup. If a setup backup exists but the patch is missing, it stops for repair on that host. Other local code edits remain in the backup. It leaves services and capture files alone. If a host fails, correct the error and rerun before launching.
+Before the first launch with this revision, stop the old services and update all ranks together. For existing private launchers in `~/spark-native.py`, run [update-launcher.py](update-launcher.py) from a clean, updated checkout of this fork on the head. Substitute your worker's SSH destination, adding any other workers on the same command line.
 
 ```bash
 python3 native/update-launcher.py login@192.0.2.2
 ```
+
+The updater sends the adjacent public launcher to each worker, then updates the head. It preserves each host's own literal `HOSTS` dictionary and backs up each changed file beside it. Other local code edits remain in the backup. Services and capture files stay untouched. If a host fails, correct the error and rerun before launching.
+
+The updater skips locally patched `spark-native-ctl` launchers. Use the matching passwordless installer to upgrade those hosts. If a setup backup exists but the patch is missing, the updater stops for repair on that host.
 
 ### Start locally
 
@@ -97,57 +113,30 @@ python3 spark-native.py start
 
 The worker command returns after launching its unit. The head follows only the current invocation until the API is ready. Use `python3 spark-native.py logs` to reattach or Ctrl-C to detach. The service continues after logout. The API listens on loopback, normally port 8888.
 
-### Stop and reclaim memory
+### Check vision on the head
 
-From rank 0, use the same ordered worker list as for startup. Choose one of these alternatives. The first leaves both hosts' caches in place for the next load. The second requests a flush on both.
-
-```bash
-python3 ~/spark-native.py stop --peers 192.0.2.2 --no-flush
-python3 ~/spark-native.py stop --peers 192.0.2.2
-```
-
-You can replace `--peers 192.0.2.2` with `--config ~/.config/spark-native/peers.conf` in either command. Add `--check` to validate the targets without stopping services, waiting for loans or flushing caches.
-
-The launcher checks the rank order and available plan details before making changes. It stops the head and its optional vision service first. It visits every worker even if the peer exit already stopped its service. Each host asks for sudo credentials if needed. When spark-attic is enabled, both modes wait up to 60 seconds for a fresh status report with zero lent and draining MiB and recheck that the services are down. A missing plan falls back to the private hostname binding and local attic files.
-
-With `--no-flush`, shutdown ends there. Otherwise each host runs `sudo -n sysctl -w vm.drop_caches=2` once. For a fresh-boot and reload comparison, apply `--no-flush` when ending the **fresh** run. Reboot separately for the pair that uses the default flush.
-
-If a worker is unreachable during preflight, the group stays unchanged. Once shutdown starts, a failure on one host does not skip the remaining workers. A failed service check, loan check or sysctl returns an error. Check the reported hosts before reloading. To finish locally, run `python3 ~/spark-native.py stop` or `python3 ~/spark-native.py stop --no-flush` on each unfinished host, using the same cache policy.
-
-**The flush is host-wide.** It requests reclamation from kernel caches including NVIDIA's reusable memory pools and filesystem metadata. It leaves pooling enabled and omits the page-cache drop flag. Other workloads may need to rebuild cached metadata. The report shows before and after values for free, available and non-slab reclaimable memory. Some freed pages were already counted as available.
-
-Stop both ranks before returning to Docker or swapping binaries. These transient units do not autostart after reboot.
-
-### Optional vision on the head
-
-With `uv` installed and the original model index available, run `python3 spark-native.py vision-setup` once on the head. It creates a separate Python 3.13 environment, installs the encoder dependencies and runs a CUDA warmup. The launcher finds the encoder relative to this checkout or in `~/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` when used standalone.
-
-Start the worker normally. On the head, use the commands below in place of a text-only start.
+After either a local or coordinated launch reports `vision: ok`, run the image ordering test on rank 0 and inspect the encoder log.
 
 ```bash
-python3 spark-native.py start --vision
-python3 spark-native.py vision-test
+python3 ~/spark-native.py vision-test
 sudo journalctl -b -u tf-vision -n 20 --no-pager
 ```
 
-The encoder listens on 127.0.0.1 port 18950. Choose a mode on the head for each launch. Workers always run without an encoder.
+### Stop the pair
 
-| Start option | Weight loading | Idle behavior |
-| --- | --- | --- |
-| Neither flag | Text only | No encoder service |
-| `--vision` | First image request | The encoder checks every 30 seconds and releases weights after more than 60 seconds idle. The process stays alive. |
-| `--preload-vision` | Before the encoder starts listening | Weights stay resident until the encoder stops. This implies `--vision`. |
-
-For a comparison with the standard Docker pool and preloaded vision on the head, use the following commands from rank 0. Keep clocks, page size, attic configuration and test inputs matched across runs.
+From rank 0, use the same ordered worker list as for startup. Shutdown leaves kernel caches intact on every host.
 
 ```bash
-python3 ~/spark-native.py start --peers 192.0.2.2 --preload-vision --pool-tokens 1572864 --check
-python3 ~/spark-native.py start --peers 192.0.2.2 --preload-vision --pool-tokens 1572864
-# Run the benchmark after TensorFold reports vision ready.
-python3 ~/spark-native.py stop --peers 192.0.2.2 --no-flush
+python3 ~/spark-native.py stop --peers 192.0.2.2
 ```
 
-To isolate the effect of vision residency, use the same pool size in both runs and change only the vision flag. Preloading leaves the embedding cache disabled and does not run a synthetic image warmup. The separate `vision-setup` check warms up a temporary process. A passwordless head also needs its installed helper to support preload. The launcher checks that capability before starting workers.
+You can replace `--peers 192.0.2.2` with `--config ~/.config/spark-native/peers.conf`. Add `--check` to validate the targets without stopping services or waiting for loans.
+
+The launcher checks the rank order and available plan details before making changes. It stops the head and its vision service first. It visits every worker even if the peer exit already stopped its service. Each host asks for sudo credentials if needed. When spark-attic is enabled, each host waits up to 60 seconds for a fresh status report with zero lent and draining MiB and rechecks that the services are down. A missing plan falls back to the private hostname binding and local attic files.
+
+If a worker is unreachable during preflight, the group stays unchanged. Once shutdown starts, a failure on one host does not skip the remaining workers. A failed service or loan check returns an error. Check the reported hosts before reloading. To finish locally, run `python3 ~/spark-native.py stop` on each unfinished host.
+
+Stop both ranks before returning to Docker or swapping binaries. These transient units do not autostart after reboot.
 
 ### KV pool and display memory
 
@@ -161,7 +150,7 @@ Use the same `--pool-tokens` value on both ranks, in multiples of 512. The flag 
 | 1,499,136 | 511 MiB | 2,047 MiB | Rank 0 log with 512 MiB loan, two tensors |
 | 1,493,504 | 509 MiB | 2,039 MiB | Calculated alternative if either loan is 510 MiB |
 
-TensorFold truncates each printed value. At 1,499,136 tokens the two tensors use approximately 511.92 MiB. The smaller pool trades 73,728 shared tokens for about 200 MiB less KV outside the loan per rank. For that experiment start the worker with `python3 spark-native.py start --pool-tokens 1499136`, then the head with `python3 spark-native.py start --vision --pool-tokens 1499136`.
+TensorFold truncates each printed value. At 1,499,136 tokens the two tensors use approximately 511.92 MiB. The smaller pool trades 73,728 shared tokens for about 200 MiB less KV outside the loan per rank. To test it manually, run `python3 spark-native.py start --pool-tokens 1499136` on the worker first, then on the head. For the standard Docker pool, substitute `1572864` on both ranks.
 
 Check placement on **both** hosts. Verify the actual transport and measured headroom under your workload.
 
@@ -170,9 +159,12 @@ sudo journalctl -b -u tf-native -o cat --no-pager |
     grep -E 'family tensors|boot growth|tp: rank|display carveout' | tail -10
 cat /run/spark-attic/status.json
 free -k -s 2 -c 5
+grep -E '^(KReclaimable|SReclaimable):' /proc/meminfo
 ```
 
-On the head, run `python3 tools/bench.py --out ~/native-baseline.json` from the recipe root. Compare like-for-like runs with matching clocks, vision state, pool size and concurrency. Check for cached prompts. Keep a different output filename for each run and compare with `python3 tools/bench.py --compare ~/native-baseline.json ~/native-test.json`.
+Record both counters with the model loaded and again after shutdown. Subtract `SReclaimable` from `KReclaimable` to track reclaimable kernel memory outside the slab allocator.
+
+On the head, run `python3 tools/bench.py --out ~/native-baseline.json` from the recipe root. Compare like-for-like runs with matching clocks, page size, attic configuration, vision state, pool size and concurrency. Check for cached prompts. Keep a different output filename for each run and compare with `python3 tools/bench.py --compare ~/native-baseline.json ~/native-test.json`.
 
 ## Experimental whole-tensor placement
 

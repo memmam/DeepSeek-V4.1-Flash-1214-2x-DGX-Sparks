@@ -2,12 +2,12 @@
 """One transient TensorFold rank per Spark. Run as your regular login user.
 Capture once on BOTH hosts before Mia's ./stop.sh removes the containers.
 Each start sizes an enabled daemon carveout from the local spark-attic status.
-Optional: run vision-setup on the head once with the Mia checkout present.
+Run vision-setup on the head once with the Mia checkout present.
 Start locally as before, or run start --peers TARGET ... on rank 0.
 Use start --config FILE for one SSH target per line in rank order.
 Only the head starts vision. Coordinated starts forward --pool-tokens to every worker.
-Use --vision for on-demand weights or --preload-vision to keep them resident.
-Stop locally or with the same --peers or --config. Add --no-flush to skip vm.drop_caches=2.
+The head preloads the vision weights and keeps them resident until stop.
+Stop locally or with the same --peers or --config. Kernel caches stay intact.
 Ctrl-C detaches logs only.
 """
 import os
@@ -122,24 +122,16 @@ def wait_for_loan():
         loans = (status.get("lent_mib"), status.get("draining_mib"))
         require(status.get("name") == "spark-attic" and status["updated"] <= time.time()
                 and all(type(x) is int and x >= 0 for x in loans),
-                "Invalid spark-attic loan report. Skipping cache flush.")
+                "Invalid spark-attic loan report.")
         # Require a new report. The previous one could predate a short-lived loan.
         if status["updated"] > stopped and loans == (0, 0):
             return
         require(time.monotonic() < deadline,
-                "No fresh confirmation from spark-attic after 60s. Skipping cache flush.")
+                "No fresh confirmation from spark-attic after 60s.")
         time.sleep(1)
 
 
-def memory_snapshot():
-    fields = {"MemFree", "MemAvailable", "KReclaimable", "SReclaimable"}
-    with open("/proc/meminfo") as f:
-        kb = {k: int(v.split()[0]) for k, v in (line.split(":", 1) for line in f) if k in fields}
-    return {"MemFree": kb["MemFree"], "MemAvailable": kb["MemAvailable"],
-            "Non-slab reclaimable": kb["KReclaimable"] - kb["SReclaimable"]}
-
-
-def stop_local(worker, *, no_flush=False, verify=False, tag=None):
+def stop_local(worker, *, verify=False, tag=None):
     units = ["tf-native.service"]
     if not worker:
         units.append("tf-vision.service")
@@ -148,10 +140,9 @@ def stop_local(worker, *, no_flush=False, verify=False, tag=None):
         # show returns inactive for a transient unit already collected by systemd.
         value = sp.check_output(["systemctl", "show", unit, "-p", "ActiveState", "--value"],
                                 text=True).strip()
-        require(value, f"Cannot confirm state of {unit}. Skipping cache flush.")
+        require(value, f"Cannot confirm state of {unit}.")
         return value
 
-    # Prompt before checking the units, never between the final check and the flush.
     if not verify:
         sp.run(["sudo", "-v"], check=True)
     stopped = ("inactive", "failed")
@@ -178,17 +169,8 @@ def stop_local(worker, *, no_flush=False, verify=False, tag=None):
         return
     wait_for_loan()
     require(all(state(unit) in stopped for unit in units),
-            "Local service still running or restarted. Skipping cache flush.")
-    if no_flush:
-        print("Stopped. Left kernel caches intact (--no-flush).", flush=True)
-        return
-    print("Flushing host-wide reclaimable kernel caches (vm.drop_caches=2)...", flush=True)
-    before = memory_snapshot()
-    sp.run(["sudo", "-n", "sysctl", "-w", "vm.drop_caches=2"], check=True)
-    after = memory_snapshot()
-    for name, old in before.items():
-        new = after[name]
-        print(f"{name:22} {old / 1024:10.2f} -> {new / 1024:10.2f} MiB  ({(new - old) / 1024:+.2f})")
+            "Local service still running or restarted.")
+    print("Stopped. Left kernel caches intact.", flush=True)
 
 
 def world_size(env):
@@ -273,7 +255,7 @@ def unit_options(env, uid):
     return ["--property=" + p for p in props]
 
 
-def vision_unit(cmd, env, uid, setup=False, *, preload=False):
+def vision_unit(cmd, env, uid, setup=False):
     # Run only Mia's encoder in this venv. Do not mix its CUDA libraries with the rank's.
     require(ENCODER.is_file(), f"Missing {ENCODER}")
     require((Path(cmd[2]) / "model.safetensors.index.json").is_file(),
@@ -294,10 +276,10 @@ def vision_unit(cmd, env, uid, setup=False, *, preload=False):
             "-p", "ProtectSystem=strict", "-p", "PrivateTmp=yes", "--setenv=HOME=/tmp",
             "-p", "InaccessiblePaths=" + " ".join("-" + p for p in hidden),
             "--setenv=MALLOC_ARENA_MAX=2", "--setenv=MALLOC_MMAP_THRESHOLD_=131072",
-            "--setenv=MALLOC_TRIM_THRESHOLD_=131072", f"--setenv=VISION_PRELOAD={int(preload)}"]
+            "--setenv=MALLOC_TRIM_THRESHOLD_=131072", "--setenv=VISION_PRELOAD=1"]
     py = [str(VISION_PY), "-IBu"]
     if setup:
-        # Warm up once in a throwaway service, before disrupting a working text server.
+        # Warm up once in a throwaway service, to verify the encoder and its dependencies.
         args += ["--unit=tf-vision-check", "--wait", "--pipe"]
         py += ["-c", "import av, runpy, sys\nsys.argv.pop(0)\n"
                "encoder = runpy.run_path(sys.argv[0])\n"
@@ -305,7 +287,7 @@ def vision_unit(cmd, env, uid, setup=False, *, preload=False):
     else:
         args += ["--unit=tf-vision", "-p", "BindsTo=tf-native.service", "-p", "After=tf-native.service"]
     return args + py + [str(ENCODER), "--model", cmd[2], "--host", "127.0.0.1",
-                        "--port", str(VISION_PORT), "--idle-unload-s", "0" if preload else "60",
+                        "--port", str(VISION_PORT), "--idle-unload-s", "0",
                         "--cache-mib", "0"]
 
 
@@ -422,7 +404,7 @@ def remote(target, args, *, prompt):
 
 
 def cancel_launch(tag):
-    # A partial start must never flush caches or stop a pre-existing unit.
+    # A partial start must never stop a pre-existing unit.
     def owning_tag():
         return sp.check_output(["systemctl", "show", "tf-native.service", "-p", "Description",
                                 "--value"], text=True).strip()
@@ -450,32 +432,30 @@ def stop_settings(host, world):
     return settings
 
 
-def stop_group(host, peers, *, no_flush, verify, tag):
+def stop_group(host, peers, *, verify, tag):
     settings = stop_settings(host, len(peers) + 1)
     stop_local(False, verify=True, tag=tag)
     jobs = []
     for rank, target in enumerate(peers, 1):
         expected = {**settings, "TF_TP_RANK": str(rank)}
-        args = ["stop", "--expect", json.dumps(expected, separators=(",", ":"))]
-        if no_flush:
-            args.append("--no-flush")
+        args = ["stop", "--rank-settings", json.dumps(expected, separators=(",", ":"))]
         if tag:
             args += ["--launch-id", tag]
         print(f"Checking rank {rank} on {target} for shutdown...", flush=True)
         remote(target, [*args, "--check"], prompt=False)
         jobs.append((target, args))
     if verify:
-        print("Shutdown checks passed. No services stopped or caches flushed.")
+        print("Shutdown checks passed. No services stopped.")
         return
 
     # Close the API first. A follower may exit as a result. Still visit every
-    # host for loan confirmation and the selected cache policy.
+    # host to confirm the loan has returned.
     failed = []
     for target, args in [(None, None), *jobs]:
         print(f"Stopping {target or host}...", flush=True)
         try:
             if target is None:
-                stop_local(False, no_flush=no_flush, tag=tag)
+                stop_local(False, tag=tag)
             else:
                 remote(target, args, prompt=True)
         except (SystemExit, OSError, sp.SubprocessError, ValueError, KeyError) as err:
@@ -493,7 +473,7 @@ def start_group(peers, env, pool_tokens, verify, launch_head, *, managed_tag=Non
             "Adding SSH targets cannot reshard a prepared model.")
     jobs = []
     for rank, target in enumerate(peers, 1):
-        args = ["start", "--expect", json.dumps(agreement(env, rank), separators=(",", ":"))]
+        args = ["start", "--rank-settings", json.dumps(agreement(env, rank), separators=(",", ":"))]
         if pool_tokens is not None:
             args += ["--pool-tokens", str(pool_tokens)]
         print(f"Checking rank {rank} on {target}...", flush=True)
@@ -530,9 +510,7 @@ def start_group(peers, env, pool_tokens, verify, launch_head, *, managed_tag=Non
         raise
 
 
-def main(action, vision=False, pool_tokens=None, peers=(), verify=False, expected=None, tag=None,
-         no_flush=False, *, preload_vision=False):
-    vision = vision or preload_vision
+def main(action, *, pool_tokens=None, peers=(), verify=False, expected=None, tag=None):
     host = socket.gethostname().split(".")[0]
     uid = os.getuid()
     import pwd
@@ -558,17 +536,17 @@ def main(action, vision=False, pool_tokens=None, peers=(), verify=False, expecte
                     "Set up passwordless controls interactively before a detached job.")
     if action == "_cancel":
         return cancel_launch(tag)
-    require(not worker or not (vision or action.startswith("vision-")),
+    require(not worker or not action.startswith("vision-"),
             "Vision runs on rank 0. Use plain start on workers.")
     if action == "stop":
         if peers:
-            return stop_group(host, peers, no_flush=no_flush, verify=verify, tag=tag)
+            return stop_group(host, peers, verify=verify, tag=tag)
         if expected is not None:
             require(worker, "An SSH target resolved to the head instead of a worker.")
             actual = stop_settings(host, int(expected["TF_TP_WORLD"]))
             require(all(expected[k] == actual[k] for k in expected.keys() & actual.keys()),
                     f"{host}: wrong worker rank or rendezvous for shutdown.")
-        return stop_local(worker, no_flush=no_flush, verify=verify, tag=tag)
+        return stop_local(worker, verify=verify, tag=tag)
     os.umask(0o077)
     candidate = PLAN.with_suffix(".pending")
     if action == "capture":
@@ -601,7 +579,7 @@ def main(action, vision=False, pool_tokens=None, peers=(), verify=False, expecte
         return
     if action == "vision-test":
         port = api_port(cmd)
-        require(health(port).get("vision") == "ok", "Start the head with --vision and wait for readiness.")
+        require(health(port).get("vision") == "ok", "Start the head and wait for vision readiness.")
         args = [sys.executable, "tools/vision_order.py", "--url", f"http://127.0.0.1:{port}"]
         for option, flag in (("--name", "--model"), ("--api-key-file", "--api-key-file")):
             if option in cmd:
@@ -615,16 +593,17 @@ def main(action, vision=False, pool_tokens=None, peers=(), verify=False, expecte
         return
     if action in ("capture", "start"):
         test = action == "capture"
+        vision = not test and not worker
         opts = unit_options(env, uid)
         if test:
             opts += ["--wait", "--pipe"]
         else:
             require(available() >= 110 * 1048576, "Under 110 GiB available. Stop the running ranks first.")
         if vision:
-            sidecar = vision_unit(cmd, env, uid, preload=preload_vision)
+            sidecar = vision_unit(cmd, env, uid)
             # A legacy passwordless helper only knows how to start the lazy encoder.
             # Check this before dispatching any worker, including on --check.
-            if preload_vision and (control := globals().get("CONTROL")):
+            if control := globals().get("CONTROL"):
                 sp.run([*control, "check", "preload"], check=True)
             opts.append(f"--setenv=TF_DSV41_VISION_ADDR=127.0.0.1:{VISION_PORT}")
         if peers or expected is not None or verify:
@@ -645,7 +624,7 @@ def main(action, vision=False, pool_tokens=None, peers=(), verify=False, expecte
             if launch_id:
                 extra = ["--description=" + launch_id, "--expand-environment=no"]
                 contract = expected if worker else agreement(env, 0)
-                service_args.extend(["--expect", json.dumps(contract, separators=(",", ":"))])
+                service_args.extend(["--rank-settings", json.dumps(contract, separators=(",", ":"))])
             sp.run(["sudo", "systemd-run", "--unit=tf-native", "--collect", "--service-type=exec",
                     f"--uid={uid}", f"--working-directory={STATE}", *opts, *extra,
                     "/usr/bin/python3", "-IS", SCRIPT, *service_args], check=True)
@@ -704,15 +683,12 @@ def cli(argv):
 
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
-        usage="%(prog)s start [--vision] [--preload-vision] [--pool-tokens N] [--peers TARGET ... | --config FILE] [--check]\n"
-              "       %(prog)s stop [--no-flush] [--peers TARGET ... | --config FILE] [--check]\n"
+        usage="%(prog)s start [--pool-tokens N] [--peers TARGET ... | --config FILE] [--check]\n"
+              "       %(prog)s stop [--peers TARGET ... | --config FILE] [--check]\n"
               "       %(prog)s capture | vision-setup | logs | vision-test",
-        epilog="Without peers, start and stop are local. Stop normally runs vm.drop_caches=2 on each host.")
+        epilog="Without peers, start and stop are local. The head preloads vision. Stop preserves kernel caches.")
     parser.add_argument("action", choices=("capture", "vision-setup", "start", "stop", "logs", "vision-test",
                                            "_check", "_serve", "_cancel"), metavar="action")
-    parser.add_argument("--vision", action="store_true", help="Start vision on the head with on-demand weights")
-    parser.add_argument("--preload-vision", action="store_true",
-                        help="Enable vision on the head and keep weights loaded until stop (implies --vision)")
     parser.add_argument("--pool-tokens", type=int, metavar="N",
                         help="Override shared KV tokens for one launch (multiple of 256 times the rank count).")
     destinations = parser.add_mutually_exclusive_group()
@@ -720,25 +696,20 @@ def cli(argv):
                               help="Control workers by SSH in rank order. Omit the head. Up to 7 targets.")
     destinations.add_argument("--config", metavar="FILE",
                               help="Read worker destinations from a file, one per line in rank order.")
-    parser.add_argument("--check", action="store_true", help="Check start or stop without changing services or caches.")
-    parser.add_argument("--no-flush", action="store_true",
-                        help="Stop and wait for loan return on every selected host without dropping caches.")
-    parser.add_argument("--expect", help=argparse.SUPPRESS)
+    parser.add_argument("--check", action="store_true", help="Check start or stop without changing services.")
+    # Old workers flush on a plain stop. Reject mixed versions at SSH preflight.
+    parser.add_argument("--rank-settings", dest="expect", help=argparse.SUPPRESS)
     parser.add_argument("--launch-id", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if (args.vision or args.preload_vision) and args.action != "start":
-        parser.error("--vision and --preload-vision are only valid with start")
     if args.pool_tokens is not None and args.action not in ("start", "_serve"):
         parser.error("--pool-tokens is only valid with start")
     group = bool(args.peers) or args.config is not None
     if (group or args.check) and args.action not in ("start", "stop"):
         parser.error("--peers, --config and --check are only valid with start or stop")
-    if args.no_flush and args.action != "stop":
-        parser.error("--no-flush is only valid with stop")
     if args.launch_id is not None and not re.fullmatch("spark-native-[0-9a-f]{32}", args.launch_id):
         parser.error("Invalid launch ID")
     if args.expect is not None:
-        if (args.action not in ("start", "stop", "_serve") or args.vision or args.preload_vision or group
+        if (args.action not in ("start", "stop", "_serve") or group
                 or (args.action == "start" and not args.check and not args.launch_id)
                 or (args.action == "_serve" and args.launch_id)):
             parser.error("Invalid internal rank request")
@@ -747,8 +718,8 @@ def cli(argv):
             parser.error("Expected rank settings")
     elif not group and (args.action == "_cancel") != bool(args.launch_id):
         parser.error("Invalid internal cleanup request")
-    main(args.action, args.vision, args.pool_tokens, peer_list(args.peers, args.config),
-         args.check, args.expect, args.launch_id, args.no_flush, preload_vision=args.preload_vision)
+    main(args.action, pool_tokens=args.pool_tokens, peers=peer_list(args.peers, args.config),
+         verify=args.check, expected=args.expect, tag=args.launch_id)
 
 
 if __name__ == "__main__":
